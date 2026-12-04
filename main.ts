@@ -1,913 +1,871 @@
-// news-image-20261203 — "The World in One Day"
-// A program that draws one flat editorial newspaper front page summing up
-// Thursday 3 December 2026: 13 illustrated stories, 6 numbers, a world map
-// with pins, 16 briefs, and an excluded-events footer.
-// Node 22, standard library only. No network, no clock, no randomness:
-// the same run always writes the same bytes.
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { deflateSync } from "node:zlib";
-import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+// The World in One Day — Thursday 3 December 2026
+// Deterministic TypeScript program (Node 22, standard library only) that draws
+// a 1024x1024 newspaper front page summing up the day's world news in one image.
+// Own PNG encoder + own serif stroke font (sentence case, lowercase a-z included).
+// No network, no clock, no randomness: the same input always yields byte-identical output.
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as zlib from "node:zlib";
+import * as crypto from "node:crypto";
 
-const W = 1024;
-const H = 1024;
-
+// ---------------------------------------------------------------------------
+// Canvas + rasterizer (3x supersampling, box-filter downsample)
+// ---------------------------------------------------------------------------
+const W = 1024, H = 1024, SS = 3;
+const SW = W * SS, SH = H * SS;
+const buf = new Uint8Array(SW * SH * 3); // RGB, supersampled
+// Fill with paper background first.
+function fillAll(r: number, g: number, b: number): void {
+  for (let i = 0; i < SW * SH; i++) { buf[i * 3] = r; buf[i * 3 + 1] = g; buf[i * 3 + 2] = b; }
+}
 type RGB = [number, number, number];
-function hx(s: string): RGB {
-  return [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)];
+// Clip rect in FINAL pixels; all pixel writes respect it (card-level clip guardrail).
+let clipX0 = 0, clipY0 = 0, clipX1 = W, clipY1 = H;
+function setClip(x0: number, y0: number, x1: number, y1: number): void {
+  clipX0 = Math.max(0, Math.floor(x0)); clipY0 = Math.max(0, Math.floor(y0));
+  clipX1 = Math.min(W, Math.ceil(x1)); clipY1 = Math.min(H, Math.ceil(y1));
+}
+function resetClip(): void { clipX0 = 0; clipY0 = 0; clipX1 = W; clipY1 = H; }
+// Source-over blend of one supersampled pixel.
+function blend(px: number, py: number, r: number, g: number, b: number, a: number): void {
+  if (a <= 0) return;
+  if (px < 0 || py < 0 || px >= SW || py >= SH) return;
+  const fx = Math.floor(px / SS), fy = Math.floor(py / SS);
+  if (fx < clipX0 || fx >= clipX1 || fy < clipY0 || fy >= clipY1) return;
+  const i = (py * SW + px) * 3;
+  if (a >= 1) { buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; return; }
+  buf[i] = Math.round(buf[i] * (1 - a) + r * a);
+  buf[i + 1] = Math.round(buf[i + 1] * (1 - a) + g * a);
+  buf[i + 2] = Math.round(buf[i + 2] * (1 - a) + b * a);
+}
+// Filled rectangle, hard edge at supersampled resolution (downsample smooths it).
+function fillRect(x: number, y: number, w: number, h: number, c: RGB): void {
+  const x0 = Math.max(0, Math.round(x * SS)), y0 = Math.max(0, Math.round(y * SS));
+  const x1 = Math.min(SW, Math.round((x + w) * SS)), y1 = Math.min(SH, Math.round((y + h) * SS));
+  const cx0 = Math.max(x0, clipX0 * SS), cy0 = Math.max(y0, clipY0 * SS);
+  const cx1 = Math.min(x1, clipX1 * SS), cy1 = Math.min(y1, clipY1 * SS);
+  for (let py = cy0; py < cy1; py++) {
+    let i = (py * SW + cx0) * 3;
+    for (let px = cx0; px < cx1; px++) { buf[i] = c[0]; buf[i + 1] = c[1]; buf[i + 2] = c[2]; i += 3; }
+  }
+}
+function fillCircle(cx: number, cy: number, r: number, c: RGB): void {
+  const x0 = Math.max(0, Math.floor((cx - r) * SS)), x1 = Math.min(SW, Math.ceil((cx + r) * SS));
+  const y0 = Math.max(0, Math.floor((cy - r) * SS)), y1 = Math.min(SH, Math.ceil((cy + r) * SS));
+  const rr = r * SS;
+  for (let py = y0; py < y1; py++) for (let px = x0; px < x1; px++) {
+    const dx = px + 0.5 - cx * SS, dy = py + 0.5 - cy * SS;
+    const d = Math.sqrt(dx * dx + dy * dy);
+    const a = Math.max(0, Math.min(1, rr + 0.5 - d));
+    if (a > 0) blend(px, py, c[0], c[1], c[2], a);
+  }
+}
+function fillPoly(pts: number[][], c: RGB): void {
+  // Even-odd point-in-polygon fill over the bounding box (final px -> SS px).
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  for (const [x, y] of pts) { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
+  const x0 = Math.max(0, Math.floor(minX * SS)), x1 = Math.min(SW, Math.ceil(maxX * SS));
+  const y0 = Math.max(0, Math.floor(minY * SS)), y1 = Math.min(SH, Math.ceil(maxY * SS));
+  for (let py = y0; py < y1; py++) for (let px = x0; px < x1; px++) {
+    const fx = (px + 0.5) / SS, fy = (py + 0.5) / SS;
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const [xi, yi] = pts[i], [xj, yj] = pts[j];
+      if (((yi > fy) !== (yj > fy)) && (fx < ((xj - xi) * (fy - yi)) / (yj - yi) + xi)) inside = !inside;
+    }
+    if (inside) blend(px, py, c[0], c[1], c[2], 1);
+  }
+}
+// Anti-aliased thick line: distance-field alpha, round caps.
+function strokeLine(x1: number, y1: number, x2: number, y2: number, w: number, c: RGB): void {
+  const r = (w * SS) / 2;
+  const minX = Math.floor(Math.min(x1, x2) * SS - r - 1), maxX = Math.ceil(Math.max(x1, x2) * SS + r + 1);
+  const minY = Math.floor(Math.min(y1, y2) * SS - r - 1), maxY = Math.ceil(Math.max(y1, y2) * SS + r + 1);
+  const ax = x1 * SS, ay = y1 * SS, bx = x2 * SS, by = y2 * SS;
+  const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+  for (let py = Math.max(0, minY); py < Math.min(SH, maxY); py++) {
+    for (let px = Math.max(0, minX); px < Math.min(SW, maxX); px++) {
+      const cx = px + 0.5, cy = py + 0.5;
+      let t = len2 === 0 ? 0 : ((cx - ax) * dx + (cy - ay) * dy) / len2;
+      t = Math.max(0, Math.min(1, t));
+      const qx = ax + t * dx, qy = ay + t * dy;
+      const d = Math.sqrt((cx - qx) * (cx - qx) + (cy - qy) * (cy - qy));
+      const a = Math.max(0, Math.min(1, r + 0.5 - d));
+      if (a > 0) blend(px, py, c[0], c[1], c[2], a);
+    }
+  }
+}
+function strokePolyline(pts: number[][], w: number, c: RGB): void {
+  for (let i = 0; i + 1 < pts.length; i++) strokeLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], w, c);
+}
+// Ring (circle outline) via distance field.
+function strokeCircle(cx: number, cy: number, r: number, w: number, c: RGB): void {
+  const rad = r * SS, half = (w * SS) / 2;
+  const x0 = Math.max(0, Math.floor((cx - r - w) * SS)), x1 = Math.min(SW, Math.ceil((cx + r + w) * SS));
+  const y0 = Math.max(0, Math.floor((cy - r - w) * SS)), y1 = Math.min(SH, Math.ceil((cy + r + w) * SS));
+  for (let py = y0; py < y1; py++) for (let px = x0; px < x1; px++) {
+    const dx = px + 0.5 - cx * SS, dy = py + 0.5 - cy * SS;
+    const d = Math.abs(Math.sqrt(dx * dx + dy * dy) - rad);
+    const a = Math.max(0, Math.min(1, half + 0.5 - d));
+    if (a > 0) blend(px, py, c[0], c[1], c[2], a);
+  }
 }
 
-// ---------------------------------------------------------------- palette
-const PAPER = hx("#FAF8F5");
-const INK = hx("#1A1A1A");
-const MUTED = hx("#5C5648");
-const NAVY = hx("#0F1E36");
-const CRIMSON = hx("#B03A2E");
-const AMBER = hx("#C67A1E");
-const FOREST = hx("#2E6B4F");
-const BLUE = hx("#4A6FA5");
-const TERRA = hx("#C96F4A");
-const GOLD = hx("#E8B54D");
-const RULE = hx("#D8D2C8");
-const CARDLINE = hx("#C9C2B4");
-const LAND = hx("#EFDCC4");
-const LANDLINE = hx("#C9A97F");
+// ---------------------------------------------------------------------------
+// PNG encoder (filter 0, zlib deflate) — deterministic
+// ---------------------------------------------------------------------------
+function crc32(data: Buffer): number {
+  let table = (crc32 as unknown as { t?: Int32Array }).t;
+  if (!table) {
+    table = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      table[n] = c;
+    }
+    (crc32 as unknown as { t?: Int32Array }).t = table;
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) crc = table[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function chunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+  const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td), 0);
+  return Buffer.concat([len, td, crc]);
+}
+function encodePNG(rgb: Buffer, w: number, h: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const raw = Buffer.alloc(h * (1 + w * 3));
+  for (let y = 0; y < h; y++) {
+    raw[y * (1 + w * 3)] = 0;
+    rgb.copy(raw, y * (1 + w * 3) + 1, y * w * 3, (y + 1) * w * 3);
+  }
+  const idat = zlib.deflateSync(raw, { level: 6 });
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr), chunk("IDAT", idat), chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+function downsample(): Buffer {
+  const out = Buffer.alloc(W * H * 3);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let r = 0, g = 0, b = 0;
+    for (let dy = 0; dy < SS; dy++) for (let dx = 0; dx < SS; dx++) {
+      const i = ((y * SS + dy) * SW + (x * SS + dx)) * 3;
+      r += buf[i]; g += buf[i + 1]; b += buf[i + 2];
+    }
+    const n = SS * SS, o = (y * W + x) * 3;
+    out[o] = Math.round(r / n); out[o + 1] = Math.round(g / n); out[o + 2] = Math.round(b / n);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------
+const PAPER: RGB = [250, 248, 245];
+const INK: RGB = [17, 24, 39];
+const BODY: RGB = [55, 65, 81];
+const NAVY: RGB = [15, 30, 54];
+const RED: RGB = [178, 34, 34];
+const DARKRED: RGB = [139, 0, 0];
+const AMBER: RGB = [180, 120, 20];
+const GREEN: RGB = [34, 120, 60];
+const BLUE: RGB = [30, 90, 160];
+const SKY: RGB = [220, 233, 242];
+const CREAM: RGB = [242, 227, 200];
+const LINE: RGB = [209, 213, 219];
 const WHITE: RGB = [255, 255, 255];
+const GOLD: RGB = [212, 175, 55];
 
-// ---------------------------------------------------------------- 5x7 font
-// Each glyph is 7 rows; each row is a 5-bit number, bit 4 = leftmost pixel.
-const FONT: Record<string, number[]> = {
-  A: [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-  B: [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
-  C: [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
-  D: [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
-  E: [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
-  F: [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
-  G: [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
-  H: [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-  I: [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-  J: [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c],
-  K: [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-  L: [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
-  M: [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
-  N: [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-  O: [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-  P: [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
-  Q: [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
-  R: [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
-  S: [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
-  T: [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-  U: [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-  V: [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
-  W: [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
-  X: [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
-  Y: [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
-  Z: [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
-  a: [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f],
-  b: [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1e],
-  c: [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e],
-  d: [0x01, 0x01, 0x0d, 0x13, 0x11, 0x11, 0x0f],
-  e: [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e],
-  f: [0x06, 0x08, 0x1e, 0x08, 0x08, 0x08, 0x08],
-  g: [0x00, 0x0f, 0x11, 0x11, 0x0f, 0x01, 0x0e],
-  h: [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
-  i: [0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e],
-  j: [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c],
-  k: [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
-  l: [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-  m: [0x00, 0x00, 0x1a, 0x15, 0x15, 0x15, 0x15],
-  n: [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11],
-  o: [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e],
-  p: [0x00, 0x00, 0x1e, 0x11, 0x11, 0x1e, 0x10],
-  q: [0x00, 0x00, 0x0d, 0x13, 0x11, 0x0f, 0x01],
-  r: [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
-  s: [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
-  t: [0x08, 0x08, 0x1e, 0x08, 0x08, 0x09, 0x06],
-  u: [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d],
-  v: [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04],
-  w: [0x00, 0x00, 0x11, 0x15, 0x15, 0x15, 0x0a],
-  x: [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11],
-  y: [0x00, 0x00, 0x11, 0x11, 0x0f, 0x01, 0x0e],
-  z: [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f],
-  "0": [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
-  "1": [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
-  "2": [0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f],
-  "3": [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
-  "4": [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
-  "5": [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
-  "6": [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
-  "7": [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-  "8": [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-  "9": [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
-  " ": [0, 0, 0, 0, 0, 0, 0],
-  "!": [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-  '"': [0x0a, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00],
-  "#": [0x0a, 0x0a, 0x1f, 0x0a, 0x1f, 0x0a, 0x0a],
-  $: [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04],
-  "%": [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-  "&": [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
-  "'": [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
-  "(": [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-  ")": [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-  "*": [0x00, 0x04, 0x15, 0x0e, 0x15, 0x04, 0x00],
-  "+": [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
-  ",": [0x00, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x08],
-  "-": [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-  ".": [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
-  "/": [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-  ":": [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
-  ";": [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x04, 0x08],
-  "<": [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-  "=": [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
-  ">": [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-  "?": [0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-  "@": [0x0e, 0x11, 0x01, 0x0d, 0x15, 0x15, 0x0e],
-  "[": [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
-  "]": [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
-  _: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
-  "°": [0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00],
-  "•": [0x00, 0x00, 0x04, 0x0e, 0x0e, 0x04, 0x00],
-  "·": [0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c, 0x00],
-  "→": [0x00, 0x04, 0x02, 0x1f, 0x02, 0x04, 0x00],
-  "—": [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-  "–": [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-  "×": [0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x00],
-  "~": [0x00, 0x00, 0x00, 0x0a, 0x15, 0x00, 0x00],
+// ---------------------------------------------------------------------------
+// Serif stroke font — glyphs as polylines on a 100-unit em.
+// y is UP from the baseline: cap height 72, x-height 48, ascender 70,
+// descender -24. `a` is the advance width in the same units.
+// Serif ticks are baked into stem ends. Draw and measure use the SAME
+// advance function, so wrapped text is exactly as wide as drawn.
+// ---------------------------------------------------------------------------
+function P(s: string): number[][] {
+  return s.trim().split(/\s+/).map((t) => { const [x, y] = t.split(",").map(Number); return [x, y]; });
+}
+type Glyph = { a: number; b?: number; p: number[][][] };
+const GLYPHS: Record<string, Glyph> = {
+  // ---- Uppercase (serif) ----
+  A: { a: 98, p: [P("6,0 46,72"), P("86,0 46,72"), P("24,26 68,26"), P("0,0 12,0"), P("80,0 92,0")] },
+  B: { a: 72, p: [P("8,0 8,72"), P("8,72 54,72 64,64 64,54 54,46 8,46"), P("8,46 56,46 66,38 66,26 56,18 54,10 40,0 8,0"), P("2,72 14,72"), P("2,0 14,0")] },
+  C: { a: 82, p: [P("76,58 60,72 32,72 14,58 8,36 12,14 30,0 58,0 76,12")] },
+  D: { a: 86, p: [P("8,0 8,72"), P("8,72 52,72 74,58 80,36 74,14 52,0 8,0"), P("2,72 14,72"), P("2,0 14,0")] },
+  E: { a: 82, p: [P("76,72 8,72 8,0 76,0"), P("8,36 58,36"), P("2,72 14,72"), P("2,0 14,0")] },
+  F: { a: 82, p: [P("8,0 8,72 76,72"), P("8,38 60,38"), P("2,72 14,72")] },
+  G: { a: 82, p: [P("74,58 58,72 30,72 12,58 8,36 12,14 30,0 58,0 76,12 76,32"), P("52,32 76,32")] },
+  H: { a: 98, p: [P("8,0 8,72"), P("86,0 86,72"), P("8,36 86,36"), P("2,0 14,0"), P("80,0 92,0"), P("2,72 14,72"), P("80,72 92,72")] },
+  I: { a: 70, p: [P("46,0 46,72"), P("28,72 64,72"), P("28,0 64,0")] },
+  J: { a: 78, p: [P("64,72 64,14 54,2 36,2 26,12"), P("56,72 72,72")] },
+  K: { a: 90, p: [P("8,0 8,72"), P("84,72 10,34"), P("30,26 84,0"), P("2,0 14,0"), P("2,72 14,72")] },
+  L: { a: 80, p: [P("8,72 8,0 74,0"), P("2,72 14,72"), P("2,0 14,0")] },
+  M: { a: 98, p: [P("6,0 6,72 46,26 86,72 86,0"), P("0,0 12,0"), P("80,0 92,0"), P("0,72 12,72"), P("80,72 92,72")] },
+  N: { a: 96, p: [P("8,0 8,72 84,0 84,72"), P("2,0 14,0"), P("78,0 90,0"), P("2,72 14,72"), P("78,72 90,72")] },
+  O: { a: 84, p: [P("38,72 56,72 72,60 78,36 72,12 56,0 38,0 22,12 16,36 22,60 38,72")] },
+  P: { a: 76, p: [P("8,0 8,72 56,72 70,60 70,46 56,36 8,36"), P("2,72 14,72"), P("2,0 14,0")] },
+  Q: { a: 92, p: [P("38,72 56,72 72,60 78,36 72,12 56,0 38,0 22,12 16,36 22,60 38,72"), P("66,14 86,0")] },
+  R: { a: 90, p: [P("8,0 8,72 56,72 70,60 70,46 56,36 8,36"), P("40,36 84,0"), P("2,72 14,72"), P("2,0 14,0")] },
+  S: { a: 82, p: [P("74,56 58,72 32,72 16,58 14,46 30,36 60,36 76,26 76,14 60,0 34,0 18,12")] },
+  T: { a: 98, p: [P("6,72 86,72"), P("46,72 46,0"), P("0,72 12,72"), P("80,72 92,72"), P("40,0 52,0")] },
+  U: { a: 96, p: [P("8,72 8,16 24,0 68,0 84,16 84,72"), P("2,72 14,72"), P("78,72 90,72")] },
+  V: { a: 98, p: [P("6,72 46,0 86,72"), P("0,72 12,72"), P("80,72 92,72")] },
+  W: { a: 100, p: [P("4,72 20,0 46,30 72,0 88,72"), P("0,72 10,72"), P("82,72 94,72")] },
+  X: { a: 90, p: [P("8,72 84,0"), P("84,72 8,0")] },
+  Y: { a: 98, p: [P("6,72 46,28 86,72"), P("46,28 46,0"), P("0,72 12,72"), P("80,72 92,72"), P("40,0 52,0")] },
+  Z: { a: 96, p: [P("8,72 84,72 8,0 84,0"), P("2,72 14,72"), P("2,0 14,0"), P("78,0 90,0")] },
+  // ---- Lowercase (serif ticks on stems, x-height 48) ----
+  a: { a: 74, p: [P("68,48 68,0"), P("28,48 48,48 64,40 68,24 64,8 48,0 28,0 12,8 8,24 12,40 28,48")] },
+  b: { a: 60, p: [P("10,70 10,0"), P("10,48 28,48 48,42 54,24 48,8 28,0 10,0"), P("4,70 16,70"), P("4,0 16,0")] },
+  c: { a: 72, p: [P("66,38 50,48 28,48 12,38 8,24 12,10 28,0 50,0 66,10")] },
+  d: { a: 68, p: [P("56,70 56,0"), P("56,48 38,48 20,40 14,24 20,8 38,0 56,0"), P("50,70 62,70"), P("50,0 62,0")] },
+  e: { a: 68, p: [P("62,18 50,0 28,0 12,12 8,26 12,40 28,48 50,48 62,38 62,26 10,26")] },
+  f: { a: 70, p: [P("56,70 56,0"), P("56,70 42,62 38,50"), P("32,38 64,38"), P("50,0 62,0")] },
+  g: { a: 74, p: [P("28,48 48,48 64,40 68,24 64,8 48,0 28,0 12,8 8,24 12,40 28,48"), P("68,48 68,-14 54,-24 34,-24 24,-14")] },
+  h: { a: 58, p: [P("10,70 10,0"), P("10,48 28,48 46,42 52,28 52,0"), P("4,70 16,70"), P("4,0 16,0")] },
+  i: { a: 26, p: [P("13,48 13,0"), P("13,70 13,60"), P("7,0 19,0")] },
+  j: { a: 30, p: [P("20,48 20,-12 12,-22 2,-20"), P("20,70 20,60")] },
+  k: { a: 58, p: [P("10,70 10,0"), P("52,48 12,22"), P("28,14 52,0"), P("4,70 16,70"), P("4,0 16,0")] },
+  l: { a: 26, p: [P("13,70 13,0"), P("7,70 19,70"), P("7,0 19,0")] },
+  m: { a: 86, p: [P("8,48 8,0"), P("8,48 24,48 40,42 44,28 44,0"), P("44,48 60,48 76,42 80,28 80,0"), P("2,48 14,48"), P("2,0 14,0")] },
+  n: { a: 58, p: [P("8,48 8,0"), P("8,48 28,48 48,42 52,28 52,0"), P("2,48 14,48"), P("2,0 14,0")] },
+  "ñ": { a: 58, p: [P("8,48 8,0"), P("8,48 28,48 48,42 52,28 52,0"), P("2,48 14,48"), P("2,0 14,0"), P("12,60 22,66 32,60 42,66")] },
+  o: { a: 60, p: [P("20,48 36,48 50,40 54,24 50,8 36,0 20,0 8,8 4,24 8,40 20,48")] },
+  p: { a: 60, p: [P("10,48 10,-24"), P("10,48 28,48 48,42 54,24 48,8 28,0 10,0"), P("4,48 16,48")] },
+  q: { a: 68, p: [P("56,48 56,-24"), P("56,48 38,48 20,40 14,24 20,8 38,0 56,0"), P("50,48 62,48")] },
+  r: { a: 52, p: [P("10,48 10,0"), P("10,48 26,48 40,44 46,36"), P("4,48 16,48"), P("4,0 16,0")] },
+  s: { a: 68, p: [P("60,40 46,48 26,48 12,40 10,32 24,24 48,24 62,16 62,8 46,0 28,0 14,8")] },
+  t: { a: 68, p: [P("46,70 46,0"), P("30,38 62,38"), P("46,0 60,0")] },
+  u: { a: 62, p: [P("8,48 8,12 20,0 44,0 56,12 56,48")] },
+  v: { a: 52, p: [P("6,48 26,0 46,48")] },
+  w: { a: 78, p: [P("4,48 16,0 30,26 44,0 58,48")] },
+  x: { a: 54, p: [P("8,48 48,0"), P("48,48 8,0")] },
+  y: { a: 52, p: [P("6,48 26,2 46,48"), P("26,2 26,-14 16,-24")] },
+  z: { a: 54, p: [P("8,48 48,48 8,0 48,0")] },
+  // ---- Digits (cap height 72) ----
+  // "9" is circle on TOP, stem down to the baseline — v3 drew it flipped.
+  "0": { a: 64, p: [P("22,72 40,72 54,60 58,36 54,12 40,0 22,0 8,12 4,36 8,60 22,72")] },
+  "1": { a: 56, p: [P("16,58 38,72 38,0"), P("24,0 50,0")] },
+  "2": { a: 78, p: [P("16,56 28,72 52,72 66,58 66,44 22,8 16,0 72,0")] },
+  "3": { a: 72, p: [P("16,60 30,72 54,72 66,60 66,48 54,38 36,36"), P("54,36 66,26 66,12 54,0 30,0 16,12")] },
+  "4": { a: 68, p: [P("52,72 14,12 62,12"), P("52,72 52,0")] },
+  "5": { a: 72, p: [P("66,72 16,72 16,40 52,40 64,30 64,14 52,0 28,0 16,10")] },
+  "6": { a: 72, p: [P("66,60 52,72 28,72 12,58 8,36 12,14 28,0 52,0 66,12 66,28 54,38 32,38 18,28")] },
+  "7": { a: 76, p: [P("12,72 70,72 36,0")] },
+  "8": { a: 60, p: [P("22,72 40,72 52,62 54,50 46,38 34,38 22,48 20,60 22,72"), P("20,38 34,38 48,30 54,18 50,6 38,0 22,0 10,8 8,20 12,32 20,38")] },
+  "9": { a: 66, p: [P("24,72 42,72 56,62 60,48 54,38 38,38 24,46 20,60 24,72"), P("60,66 60,0")] },
+  // ---- Punctuation ----
+  " ": { a: 30, p: [] },
+  ".": { a: 26, p: [P("8,4 18,4")] },
+  ",": { a: 26, p: [P("8,6 18,6"), P("16,6 10,-10")] },
+  ":": { a: 26, p: [P("8,34 18,34"), P("8,4 18,4")] },
+  ";": { a: 26, p: [P("8,34 18,34"), P("16,6 10,-10")] },
+  "'": { a: 26, p: [P("14,70 10,58")] },
+  "\u2019": { a: 26, p: [P("14,70 10,58")] },
+  '"': { a: 44, p: [P("12,70 8,58"), P("30,70 26,58")] },
+  "-": { a: 40, p: [P("6,36 34,36")] },
+  "\u2013": { a: 46, p: [P("4,36 40,36")] },
+  "\u2014": { a: 60, p: [P("2,36 54,36")] },
+  "(": { a: 34, p: [P("26,72 14,36 26,0")] },
+  ")": { a: 34, p: [P("8,72 20,36 8,0")] },
+  "%": { a: 80, p: [P("16,72 28,72 34,64 34,56 28,48 16,48 10,56 10,64 16,72"), P("64,24 52,24 46,16 46,8 52,0 64,0 70,8 70,16 64,24"), P("70,72 10,0")] },
+  "+": { a: 52, p: [P("26,12 26,60"), P("6,36 46,36")] },
+  "/": { a: 40, p: [P("30,72 10,0")] },
+  "&": { a: 66, p: [P("52,54 40,62 26,62 14,52 14,40 26,32 44,32 58,22 58,10 46,0 28,0 14,10"), P("26,32 44,48 52,62")] },
+  "$": { a: 62, p: [P("52,56 40,68 22,68 10,58 10,46 24,38 44,38 56,30 56,18 44,8 24,8 12,16"), P("34,74 34,-6")] },
+  "#": { a: 68, p: [P("22,72 18,0"), P("46,72 42,0"), P("8,48 60,48"), P("10,20 62,20")] },
+  "?": { a: 62, p: [P("18,54 28,68 46,68 56,56 56,44 42,34 36,28 36,20"), P("32,6 42,6")] },
+  "!": { a: 30, p: [P("15,72 15,20"), P("11,4 19,4")] },
+  "\u2022": { a: 30, p: [P("8,36 15,36 20,41 20,48 15,53 8,53 3,48 3,41 8,36")] },
+  "\u00b0": { a: 30, p: [P("10,66 18,66 22,70 22,76 18,80 10,80 6,76 6,70 10,66")] },
+  "\u2192": { a: 56, p: [P("4,36 48,36"), P("36,26 50,36 36,46")] },
+  "\u00b7": { a: 26, p: [P("8,40 18,40")] },
+  "~": { a: 52, p: [P("6,32 16,42 26,32 36,42 46,32")] },
 };
-
-// ---------------------------------------------------------------- canvas
-class Canvas {
-  data = new Uint8Array(W * H * 3);
-  constructor(bg: RGB) {
-    for (let i = 0; i < W * H; i++) {
-      this.data[i * 3] = bg[0];
-      this.data[i * 3 + 1] = bg[1];
-      this.data[i * 3 + 2] = bg[2];
-    }
-  }
-  px(x: number, y: number, c: RGB): void {
-    const ix = Math.round(x);
-    const iy = Math.round(y);
-    if (ix < 0 || iy < 0 || ix >= W || iy >= H) return;
-    const o = (iy * W + ix) * 3;
-    this.data[o] = c[0];
-    this.data[o + 1] = c[1];
-    this.data[o + 2] = c[2];
-  }
-  rect(x: number, y: number, w: number, h: number, c: RGB): void {
-    const x0 = Math.max(0, Math.round(x));
-    const y0 = Math.max(0, Math.round(y));
-    const x1 = Math.min(W, Math.round(x + w));
-    const y1 = Math.min(H, Math.round(y + h));
-    for (let yy = y0; yy < y1; yy++) {
-      const base = (yy * W + x0) * 3;
-      for (let xx = x0; xx < x1; xx++) {
-        const o = base + (xx - x0) * 3;
-        this.data[o] = c[0];
-        this.data[o + 1] = c[1];
-        this.data[o + 2] = c[2];
-      }
-    }
-  }
-  hline(x: number, y: number, w: number, c: RGB): void {
-    this.rect(x, y, w, 1, c);
-  }
-  vline(x: number, y: number, h: number, c: RGB): void {
-    this.rect(x, y, 1, h, c);
-  }
-  frame(x: number, y: number, w: number, h: number, c: RGB): void {
-    this.hline(x, y, w, c);
-    this.hline(x, y + h - 1, w, c);
-    this.vline(x, y, h, c);
-    this.vline(x + w - 1, y, h, c);
-  }
-  line(x0: number, y0: number, x1: number, y1: number, w: number, c: RGB): void {
-    const dx = x1 - x0;
-    const dy = y1 - y0;
-    const steps = Math.max(Math.abs(dx), Math.abs(dy), 1) * 2;
-    const r = Math.max(0, Math.floor(w / 2));
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      this.disc(x0 + dx * t, y0 + dy * t, r, c);
-    }
-  }
-  disc(cx: number, cy: number, r: number, c: RGB): void {
-    const rr = Math.max(0, Math.round(r));
-    for (let dy = -rr; dy <= rr; dy++) {
-      const dx = Math.floor(Math.sqrt(rr * rr - dy * dy));
-      this.rect(cx - dx, cy + dy, dx * 2 + 1, 1, c);
-    }
-  }
-  ring(cx: number, cy: number, r: number, w: number, c: RGB): void {
-    const rr = Math.max(1, Math.round(r));
-    const inner = Math.max(0, rr - Math.round(w));
-    for (let dy = -rr; dy <= rr; dy++) {
-      const outer = Math.floor(Math.sqrt(rr * rr - dy * dy));
-      const innerDx = dy * dy <= inner * inner ? Math.floor(Math.sqrt(inner * inner - dy * dy)) : -1;
-      if (innerDx >= 0) {
-        this.rect(cx - outer, cy + dy, outer - innerDx, 1, c);
-        this.rect(cx + innerDx + 1, cy + dy, outer - innerDx, 1, c);
-      } else {
-        this.rect(cx - outer, cy + dy, outer * 2 + 1, 1, c);
-      }
-    }
-  }
-  // Filled polygon, points as [x, y] pairs. Scanline fill.
-  poly(pts: [number, number][], c: RGB): void {
-    let minY = H;
-    let maxY = 0;
-    for (const p of pts) {
-      minY = Math.min(minY, Math.floor(p[1]));
-      maxY = Math.max(maxY, Math.ceil(p[1]));
-    }
-    minY = Math.max(0, minY);
-    maxY = Math.min(H - 1, maxY);
-    for (let y = minY; y <= maxY; y++) {
-      const xs: number[] = [];
-      for (let i = 0; i < pts.length; i++) {
-        const a = pts[i];
-        const b = pts[(i + 1) % pts.length];
-        if ((a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y)) {
-          const t = (y - a[1]) / (b[1] - a[1]);
-          xs.push(a[0] + t * (b[0] - a[0]));
-        }
-      }
-      xs.sort((p, q) => p - q);
-      for (let i = 0; i + 1 < xs.length; i += 2) {
-        this.rect(Math.ceil(xs[i]), y, Math.floor(xs[i + 1]) - Math.ceil(xs[i]) + 1, 1, c);
-      }
-    }
-  }
-  // Filled triangle helper.
-  tri(x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, c: RGB): void {
-    this.poly([[x0, y0], [x1, y1], [x2, y2]], c);
-  }
-  // Rounded rect: plain rect with the 4 corner pixels trimmed per corner radius.
-  rrect(x: number, y: number, w: number, h: number, r: number, c: RGB): void {
-    this.rect(x + r, y, w - 2 * r, h, c);
-    this.rect(x, y + r, w, h - 2 * r, c);
-    const corners: [number, number][] = [
-      [x + r, y + r],
-      [x + w - r - 1, y + r],
-      [x + r, y + h - r - 1],
-      [x + w - r - 1, y + h - r - 1],
-    ];
-    for (const [cx, cy] of corners) this.disc(cx, cy, r, c);
-  }
+// Left-bearing normalization (v5 fix, verified from the render): shift every
+// glyph so its ink starts at the cursor and set the advance to ink width + 12.
+// Without this, glyphs whose ink sits right of the advance origin ("t" at
+// x=30, "f" at x=32) read detached from the preceding letter ("hea t",
+// "s trikes"). Computed from each glyph's own polygons at load time.
+for (const g of Object.values(GLYPHS)) {
+  if (g.p.length === 0) { g.b = 0; continue; } // space: no ink
+  let minX = 1e9, maxX = -1e9;
+  for (const line of g.p) for (const [x] of line) { if (x < minX) minX = x; if (x > maxX) maxX = x; }
+  g.b = minX;
+  g.a = maxX - minX + 12;
 }
-
-// ---------------------------------------------------------------- text
-function textWidth(s: string, scale: number): number {
+const warnings: string[] = [];
+// Advance of one character at cap-height `size`, in final pixels.
+// Identical for draw and measure — the v3 overflow bug was measuring something
+// different from what was drawn. No case transform anywhere: text is drawn
+// exactly as authored (sentence case), so measure and draw always agree.
+// v5: every advance is the ink width + 12 units (left-bearing normalized,
+// computed from each glyph's own polygons at load time), plus weight * 0.52
+// per character so measured width matches drawn width including stroke weight.
+// The earlier max(x)+6 rule left "t"/"f" detached ("hea t"); the bearing
+// normalization fixes that while keeping a uniform gap and no overlaps.
+function glyphAdvance(ch: string, size: number, weight: number): number {
+  const g = GLYPHS[ch];
+  if (!g) { if (!warnings.includes("missing glyph: " + ch)) warnings.push("missing glyph: " + ch); return size * 0.5; }
+  return (g.a * size) / 72 + weight * 0.52;
+}
+function measure(text: string, size: number, tracking = 0, weight = 1.0): number {
   let w = 0;
-  for (const ch of s) {
-    if (FONT[ch]) w += 6 * scale;
-    else w += 6 * scale; // unknown char: blank advance
-  }
-  return w > 0 ? w - scale : 0; // no trailing space
+  for (let i = 0; i < text.length; i++) { w += glyphAdvance(text[i], size, weight); if (i < text.length - 1) w += tracking; }
+  return w;
 }
-
-function drawGlyph(cv: Canvas, ch: string, x: number, y: number, scale: number, c: RGB, bold: boolean): void {
-  const g = FONT[ch];
+function drawGlyph(ch: string, x: number, baselineY: number, size: number, c: RGB, weight: number): void {
+  const g = GLYPHS[ch];
   if (!g) return;
-  const dxs = bold ? [0, Math.max(1, Math.floor(scale / 2))] : [0];
-  for (let row = 0; row < 7; row++) {
-    const bits = g[row];
-    for (let col = 0; col < 5; col++) {
-      if (bits & (1 << (4 - col))) {
-        for (const dx of dxs) {
-          cv.rect(x + dx + col * scale, y + row * scale, scale, scale, c);
-        }
-      }
-    }
+  const s = size / 72; // units -> px (size is cap height in px)
+  const b = g.b || 0; // left bearing: ink starts at the cursor, not at x+b
+  const drawLine = (line: number[][]): void => {
+    const pts = line.map(([gx, gy]) => [x + (gx - b) * s, baselineY - gy * s]);
+    strokePolyline(pts, weight, c);
+    // Double-stem bolding: a second pass offset by weight*0.15 px makes bold
+    // strokes read solid instead of hollow wireframe.
+    if (weight >= 1.8) strokePolyline(pts.map(([px, py]) => [px + weight * 0.15, py]), weight, c);
+  };
+  // i and j: the dot is polyline 1 (a short vertical segment). Draw it as a
+  // filled circle so it stays a dot at every size instead of a dash.
+  if ((ch === "i" || ch === "j") && g.p.length > 1) {
+    const dot = g.p[1];
+    const dcx = x + ((dot[0][0] + dot[dot.length - 1][0]) / 2 - b) * s;
+    const dcy = baselineY - ((dot[0][1] + dot[dot.length - 1][1]) / 2) * s;
+    fillCircle(dcx, dcy, Math.max(5 * s, weight * 0.5), c);
+    g.p.forEach((line, idx) => { if (idx !== 1) drawLine(line); });
+    return;
   }
+  for (const line of g.p) drawLine(line);
 }
-
-interface TextOpts {
-  bold?: boolean;
-  align?: "left" | "center" | "right";
-  tracking?: number; // extra px between chars
-}
-function drawText(cv: Canvas, x: number, y: number, s: string, scale: number, c: RGB, opts: TextOpts = {}): void {
-  const bold = opts.bold ?? false;
-  const tracking = opts.tracking ?? 0;
-  let w = textWidth(s, scale);
-  if (tracking) w += tracking * (s.length - 1);
+// Draw left-aligned text at (x, baselineY). Returns the x after the last glyph.
+function drawText(x: number, baselineY: number, text: string, size: number, c: RGB, weight: number, tracking = 0): number {
   let cx = x;
-  if (opts.align === "center") cx = x - Math.floor(w / 2);
-  if (opts.align === "right") cx = x - w;
-  for (const ch of s) {
-    drawGlyph(cv, ch, cx, y, scale, c, bold);
-    cx += 6 * scale + tracking;
+  for (let i = 0; i < text.length; i++) {
+    drawGlyph(text[i], cx, baselineY, size, c, weight);
+    cx += glyphAdvance(text[i], size, weight) + (i < text.length - 1 ? tracking : 0);
   }
+  return cx;
 }
-
-// Wrap text to lines of at most maxW px (scale 1 = 6px per char cell).
-function wrap(s: string, maxW: number, scale: number): string[] {
-  const words = s.split(" ");
+function drawTextC(cx: number, baselineY: number, text: string, size: number, c: RGB, weight: number, tracking = 0): number {
+  const w = measure(text, size, tracking, weight);
+  return drawText(cx - w / 2, baselineY, text, size, c, weight, tracking);
+}
+// Greedy word wrap by PIXEL width; at most maxLines lines; overflow truncated
+// with "..." so text can never spill out of its card.
+function wrapText(text: string, maxW: number, size: number, maxLines: number, tracking = 0, weight = 1.0): string[] {
+  const words = text.split(/\s+/).filter((w) => w.length > 0);
   const lines: string[] = [];
   let cur = "";
   for (const word of words) {
-    const trial = cur ? cur + " " + word : word;
-    if (textWidth(trial, scale) <= maxW || !cur) {
-      cur = trial;
-    } else {
-      lines.push(cur);
-      cur = word;
-    }
+    const cand = cur ? cur + " " + word : word;
+    if (measure(cand, size, tracking, weight) <= maxW || cur === "") { cur = cand; continue; }
+    lines.push(cur);
+    if (lines.length >= maxLines) { cur = ""; break; }
+    cur = word;
   }
-  if (cur) lines.push(cur);
+  if (cur && lines.length < maxLines) lines.push(cur);
+  // If words remain or the last line still overflows, trim it with "...".
+  const used = lines.join(" ").split(/\s+/).filter((w) => w.length > 0).length;
+  if (used < words.length && lines.length > 0) {
+    let last = lines[lines.length - 1];
+    while (last.length > 1 && measure(last + "...", size, tracking, weight) > maxW) last = last.slice(0, -1).trimEnd();
+    lines[lines.length - 1] = last + "...";
+    warnings.push(`truncated: "${text}"`);
+  }
   return lines;
 }
+// Draw a wrapped block of exactly `maxLines` slots (short blocks leave blanks,
+// keeping WHY IT MATTERS / source baselines aligned across a row).
+function drawBlock(x: number, yTop: number, text: string, size: number, c: RGB, weight: number, maxW: number, maxLines: number, leading: number, tracking = 0): void {
+  const lines = wrapText(text, maxW, size, maxLines, tracking, weight);
+  for (let i = 0; i < lines.length; i++) drawText(x, yTop + (i + 1) * size * 0.72 + i * (leading - size * 0.72), lines[i], size, c, weight, tracking);
+}
+// Auto-shrink centred text to fit maxW (numbers strip).
+function drawTextFit(cx: number, baselineY: number, text: string, size: number, maxW: number, c: RGB, weight: number): void {
+  let s = size, w = weight;
+  const m = measure(text, size, 0, weight);
+  if (m > maxW) { const k = maxW / m; s = size * k; w = Math.max(0.7, weight * k); }
+  drawTextC(cx, baselineY, text, s, c, w, 0);
+}
 
-// ---------------------------------------------------------------- PNG out
-const CRC_TABLE: number[] = (() => {
-  const t: number[] = [];
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
+// ---------------------------------------------------------------------------
+// Scenes — flat editorial vector art, one per card (x, y, w, h in final px)
+// ---------------------------------------------------------------------------
+function roundRect(x: number, y: number, w: number, h: number, r: number, c: RGB): void {
+  fillRect(x + r, y, w - 2 * r, h, c);
+  fillRect(x, y + r, w, h - 2 * r, c);
+  fillCircle(x + r, y + r, r, c); fillCircle(x + w - r, y + r, r, c);
+  fillCircle(x + r, y + h - r, r, c); fillCircle(x + w - r, y + h - r, r, c);
+}
+function pill(x: number, y: number, text: string, size: number, bg: RGB, fg: RGB): void {
+  const w = measure(text, size, 0.4, 1.0) + 12;
+  roundRect(x - w, y, w, size + 7, 4, bg);
+  drawText(x - w + 6, y + size + 1, text, size, fg, 1.0, 0.4);
+}
+function badge(cx: number, cy: number, n: number): void {
+  fillCircle(cx, cy, 9, RED);
+  strokeCircle(cx, cy, 9, 1, WHITE);
+  drawTextC(cx, cy + 3, String(n), 9, WHITE, 1.2, 0);
+}
+function sceneKyiv(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [214, 226, 235]); // pale sky
+  fillRect(x, y + h * 0.62, w, h * 0.38, [120, 128, 138]); // street
+  // mall block
+  fillRect(x + w * 0.08, y + h * 0.30, w * 0.84, h * 0.36, [240, 240, 238]);
+  fillRect(x + w * 0.08, y + h * 0.30, w * 0.84, h * 0.07, [90, 120, 160]);
+  for (let i = 0; i < 7; i++) fillRect(x + w * (0.12 + i * 0.115), y + h * 0.42, w * 0.075, h * 0.16, [140, 175, 205]);
+  // roof hole + flame
+  fillPoly([[x + w * 0.55, y + h * 0.30], [x + w * 0.62, y + h * 0.30], [x + w * 0.60, y + h * 0.38], [x + w * 0.56, y + h * 0.38]], [40, 40, 40]);
+  fillPoly([[x + w * 0.56, y + h * 0.32], [x + w * 0.585, y + h * 0.14], [x + w * 0.61, y + h * 0.32]], [255, 140, 0]);
+  fillPoly([[x + w * 0.575, y + h * 0.32], [x + w * 0.59, y + h * 0.20], [x + w * 0.60, y + h * 0.32]], [255, 210, 0]);
+  // smoke plume
+  fillCircle(x + w * 0.66, y + h * 0.16, 7, [90, 90, 95]); fillCircle(x + w * 0.72, y + h * 0.08, 9, [110, 110, 115]); fillCircle(x + w * 0.79, y + h * 0.03, 7, [130, 130, 135]);
+  // fire engine
+  fillRect(x + w * 0.06, y + h * 0.72, w * 0.22, h * 0.14, [200, 30, 30]);
+  fillRect(x + w * 0.26, y + h * 0.68, w * 0.10, h * 0.18, [200, 30, 30]);
+  fillRect(x + w * 0.27, y + h * 0.70, w * 0.07, h * 0.07, [180, 220, 240]);
+  fillCircle(x + w * 0.11, y + h * 0.88, 4, [30, 30, 30]); fillCircle(x + w * 0.30, y + h * 0.88, 4, [30, 30, 30]);
+  // debris
+  fillRect(x + w * 0.55, y + h * 0.70, 6, 3, [70, 70, 70]); fillRect(x + w * 0.68, y + h * 0.76, 8, 3, [90, 90, 90]); fillRect(x + w * 0.82, y + h * 0.68, 5, 3, [60, 60, 60]);
+}
+function sceneClimate(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, NAVY);
+  const n = 12, bw = (w * 0.82) / n;
+  for (let i = 0; i < n; i++) {
+    const bh = h * (0.18 + 0.55 * (i / (n - 1)));
+    const r = Math.round(240 - i * 8), g = Math.round(190 - i * 10), b = Math.round(60 + i * 4);
+    fillRect(x + w * 0.05 + i * bw, y + h * 0.88 - bh, bw * 0.8, bh, [r, g, b]);
   }
-  return t;
-})();
-
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+  // dashed 2C line
+  for (let dx = 0; dx < w * 0.9; dx += 10) strokeLine(x + w * 0.05 + dx, y + h * 0.22, x + w * 0.05 + dx + 6, y + h * 0.22, 1.5, [255, 220, 120]);
+  drawText(x + w * 0.06, y + h * 0.18, "2\u00b0C LINE", 7, [255, 220, 120], 1.0, 0.3);
+  // thermometer
+  fillRect(x + w * 0.90, y + h * 0.20, 6, h * 0.55, WHITE);
+  fillRect(x + w * 0.90, y + h * 0.55, 6, h * 0.20, [230, 40, 40]);
+  fillCircle(x + w * 0.90 + 3, y + h * 0.78, 7, [230, 40, 40]);
+  strokeCircle(x + w * 0.90 + 3, y + h * 0.78, 7, 1.5, WHITE);
+  drawText(x + w * 0.06, y + h * 0.97, "2015", 7, [200, 210, 225], 0.8, 0.3);
+  drawText(x + w * 0.42, y + h * 0.97, "2021", 7, [200, 210, 225], 0.8, 0.3);
+  drawText(x + w * 0.76, y + h * 0.97, "2026", 7, [200, 210, 225], 0.8, 0.3);
 }
-
-function pngChunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(td), 0);
-  return Buffer.concat([len, td, crc]);
-}
-
-function encodePNG(cv: Canvas): Buffer {
-  const raw = Buffer.alloc(H * (1 + W * 3));
-  for (let y = 0; y < H; y++) {
-    raw[y * (1 + W * 3)] = 0; // filter: none
-    raw.set(cv.data.subarray(y * W * 3, (y + 1) * W * 3), y * (1 + W * 3) + 1);
-  }
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(W, 0);
-  ihdr.writeUInt32BE(H, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // colour type RGB
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-  const idat = deflateSync(raw, { level: 9 });
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", idat),
-    pngChunk("IEND", Buffer.alloc(0)),
-  ]);
-}
-
-// ---------------------------------------------------------------- scenes
-// Each scene is drawn in a box (x, y, w, h) using fractional coordinates so
-// the same drawing works for the wide row-1 cards and the narrow rows below.
-function drawScene(cv: Canvas, n: number, x: number, y: number, w: number, h: number): void {
-  const X = (fx: number): number => x + fx * w;
-  const Y = (fy: number): number => y + fy * h;
-  const S = (f: number): number => f * Math.min(w, h);
-  switch (n) {
-    case 1: {
-      // Kyiv mall: pale sky, mall block, fire burst on the roof, smoke, drone.
-      cv.rect(x, y, w, h, hx("#DCE6F2"));
-      cv.rect(X(0.05), Y(0.62), w * 0.9, h * 0.38, hx("#F4EFE8"));
-      cv.rect(X(0.05), Y(0.55), w * 0.9, h * 0.08, hx("#8A97A8"));
-      for (let i = 0; i < 8; i++) {
-        cv.rect(X(0.09 + i * 0.105), Y(0.68), w * 0.06, h * 0.22, hx("#7FA3C8"));
-      }
-      cv.rect(X(0.42), Y(0.78), w * 0.16, h * 0.22, hx("#5B7FA6"));
-      // fire burst
-      cv.disc(X(0.52), Y(0.52), S(0.16), hx("#E8A33D"));
-      cv.disc(X(0.52), Y(0.52), S(0.10), hx("#D95D28"));
-      cv.disc(X(0.52), Y(0.50), S(0.05), hx("#F6D365"));
-      // smoke
-      cv.disc(X(0.60), Y(0.30), S(0.13), hx("#6E6A63"));
-      cv.disc(X(0.68), Y(0.18), S(0.10), hx("#8A857C"));
-      cv.disc(X(0.76), Y(0.08), S(0.08), hx("#A39D93"));
-      // drone + dashed path
-      for (let i = 0; i < 6; i++) cv.disc(X(0.86 - i * 0.03), Y(0.22 + i * 0.02), 1, INK);
-      cv.disc(X(0.88), Y(0.20), S(0.035), INK);
-      cv.line(X(0.845), Y(0.165), X(0.915), Y(0.235), 2, INK);
-      cv.line(X(0.845), Y(0.235), X(0.915), Y(0.165), 2, INK);
-      break;
-    }
-    case 2: {
-      // November heat: navy sky, rising bars amber to red, thermometer.
-      cv.rect(x, y, w, h, hx("#12263F"));
-      const bars = [0.28, 0.34, 0.40, 0.46, 0.52, 0.60, 0.68, 0.86];
-      const cols = ["#E8B54D", "#E8B54D", "#DD9A3C", "#DD9A3C", "#D97B2E", "#D97B2E", "#C9502E", "#C0392B"];
-      for (let i = 0; i < bars.length; i++) {
-        const bw = w * 0.075;
-        cv.rect(X(0.05 + i * 0.095), Y(0.92) - h * bars[i], bw, h * bars[i], hx(cols[i]));
-      }
-      // thermometer
-      cv.rect(X(0.88), Y(0.18), w * 0.045, h * 0.52, WHITE);
-      cv.disc(X(0.9025), Y(0.74), S(0.075), WHITE);
-      cv.rect(X(0.893), Y(0.42), w * 0.02, h * 0.30, hx("#C0392B"));
-      cv.disc(X(0.9025), Y(0.74), S(0.05), hx("#C0392B"));
-      break;
-    }
-    case 3: {
-      // India parliament: sandstone dome building + semicircular seat chart.
-      cv.rect(x, y, w, h, hx("#F3E4C8"));
-      cv.rect(X(0.04), Y(0.62), w * 0.42, h * 0.38, hx("#D9A45B"));
-      cv.poly([[X(0.10), Y(0.62)], [X(0.40), Y(0.62)], [X(0.25), Y(0.30)]], hx("#C98F3D"));
-      cv.rect(X(0.245), Y(0.16), w * 0.01, h * 0.16, INK);
-      cv.rect(X(0.25), Y(0.16), w * 0.07, h * 0.05, hx("#E8822E"));
-      cv.rect(X(0.25), Y(0.21), w * 0.07, h * 0.05, WHITE);
-      cv.rect(X(0.25), Y(0.26), w * 0.07, h * 0.05, hx("#2E6B4F"));
-      for (let i = 0; i < 4; i++) cv.rect(X(0.10 + i * 0.09), Y(0.72), w * 0.04, h * 0.20, hx("#8A5A24"));
-      // seat semicircle: rows of dots on a true semicircle (pixel radius)
-      const seatCols = [hx("#E8822E"), hx("#2E6B4F"), hx("#4A6FA5"), hx("#B03A2E"), hx("#8A97A8")];
-      const radii = [0.30, 0.23, 0.16, 0.09];
-      for (let r = 0; r < radii.length; r++) {
-        const R = S(radii[r]);
-        const count = 9 - r;
-        for (let i = 0; i < count; i++) {
-          const a = Math.PI * (0.06 + (0.88 * i) / (count - 1));
-          const px = X(0.72) + Math.cos(a) * R;
-          const py = Y(0.86) - Math.sin(a) * R;
-          cv.disc(px, py, Math.max(1, Math.round(S(0.025))), seatCols[(i + r) % seatCols.length]);
-        }
-      }
-      break;
-    }
-    case 4: {
-      // US jobless: falling green bars, down arrow.
-      cv.rect(x, y, w, h, hx("#E4EFE6"));
-      const bars = [0.78, 0.70, 0.62, 0.55, 0.46, 0.34];
-      for (let i = 0; i < bars.length; i++) {
-        const bw = w * 0.09;
-        cv.rect(X(0.06 + i * 0.13), Y(0.92) - h * bars[i], bw, h * bars[i], hx(i < 4 ? "#5B8A6E" : "#2E6B4F"));
-      }
-      cv.line(X(0.08), Y(0.18), X(0.86), Y(0.62), 3, hx("#2E6B4F"));
-      cv.tri(X(0.86), Y(0.62), X(0.76), Y(0.58), X(0.84), Y(0.74), hx("#2E6B4F"));
-      break;
-    }
-    case 5: {
-      // EU visas: blue field, circle of gold stars, passport with red slash.
-      cv.rect(x, y, w, h, hx("#1F3A6E"));
-      for (let i = 0; i < 12; i++) {
-        const a = (i / 12) * Math.PI * 2 - Math.PI / 2;
-        cv.disc(X(0.30) + Math.cos(a) * w * 0.20, Y(0.50) + Math.sin(a) * h * 0.36, S(0.028), GOLD);
-      }
-      // passport
-      cv.rect(X(0.62), Y(0.24), w * 0.26, h * 0.56, hx("#7A1F1A"));
-      cv.rect(X(0.65), Y(0.30), w * 0.20, h * 0.10, GOLD);
-      cv.disc(X(0.75), Y(0.60), S(0.07), GOLD);
-      cv.ring(X(0.75), Y(0.52), S(0.17), 3, hx("#C0392B"));
-      cv.line(X(0.63), Y(0.40), X(0.87), Y(0.64), 3, hx("#C0392B"));
-      break;
-    }
-    case 6: {
-      // Nvidia / Senate: dark navy, capitol dome silhouette, green chip.
-      cv.rect(x, y, w, h, hx("#0F1E36"));
-      cv.rect(X(0.06), Y(0.58), w * 0.5, h * 0.42, hx("#E8E4DA"));
-      cv.poly([[X(0.16), Y(0.58)], [X(0.46), Y(0.58)], [X(0.31), Y(0.28)]], hx("#E8E4DA"));
-      cv.rect(X(0.295), Y(0.18), w * 0.03, h * 0.12, hx("#E8E4DA"));
-      for (let i = 0; i < 5; i++) cv.rect(X(0.10 + i * 0.09), Y(0.68), w * 0.04, h * 0.22, hx("#8A97A8"));
-      // chip
-      cv.rect(X(0.66), Y(0.30), w * 0.24, h * 0.44, hx("#1E7A4C"));
-      cv.rect(X(0.71), Y(0.40), w * 0.14, h * 0.24, hx("#27AE60"));
-      for (let i = 0; i < 4; i++) {
-        cv.rect(X(0.66), Y(0.34 + i * 0.11), w * 0.05, h * 0.02, GOLD);
-        cv.rect(X(0.85), Y(0.34 + i * 0.11), w * 0.05, h * 0.02, GOLD);
-        cv.rect(X(0.70 + i * 0.06), Y(0.30), w * 0.02, h * 0.05, GOLD);
-        cv.rect(X(0.70 + i * 0.06), Y(0.69), w * 0.02, h * 0.05, GOLD);
-      }
-      break;
-    }
-    case 7: {
-      // Gaza floods: grey rain sky, tents half-submerged, wave band.
-      cv.rect(x, y, w, h, hx("#B9C4CC"));
-      for (let i = 0; i < 10; i++) {
-        cv.line(X(0.05 + i * 0.10), Y(0.06), X(0.02 + i * 0.10), Y(0.22), 1, hx("#7C8A96"));
-      }
-      // tents
-      cv.tri(X(0.06), Y(0.78), X(0.20), Y(0.78), X(0.13), Y(0.48), hx("#EFE8DC"));
-      cv.tri(X(0.24), Y(0.78), X(0.38), Y(0.78), X(0.31), Y(0.52), hx("#D8CDB8"));
-      cv.tri(X(0.44), Y(0.78), X(0.58), Y(0.78), X(0.51), Y(0.46), hx("#EFE8DC"));
-      cv.tri(X(0.62), Y(0.78), X(0.76), Y(0.78), X(0.69), Y(0.54), hx("#D8CDB8"));
-      cv.tri(X(0.80), Y(0.78), X(0.94), Y(0.78), X(0.87), Y(0.50), hx("#EFE8DC"));
-      // flood water
-      cv.rect(x, Y(0.78), w, h * 0.22, hx("#3E6E8E"));
-      cv.line(X(0.04), Y(0.86), X(0.30), Y(0.86), 2, WHITE);
-      cv.line(X(0.40), Y(0.92), X(0.66), Y(0.92), 2, WHITE);
-      cv.line(X(0.72), Y(0.85), X(0.96), Y(0.85), 2, WHITE);
-      break;
-    }
-    case 8: {
-      // Nepal: pale sky, grey-blue mountains with snow caps.
-      cv.rect(x, y, w, h, hx("#DCE8F0"));
-      cv.poly([[X(0.00), Y(1.0)], [X(0.34), Y(1.0)], [X(0.17), Y(0.22)]], hx("#7C8A96"));
-      cv.poly([[X(0.24), Y(1.0)], [X(0.62), Y(1.0)], [X(0.43), Y(0.10)]], hx("#5B6B7A"));
-      cv.poly([[X(0.52), Y(1.0)], [X(0.90), Y(1.0)], [X(0.71), Y(0.30)]], hx("#8A97A8"));
-      cv.poly([[X(0.13), Y(0.38)], [X(0.21), Y(0.38)], [X(0.17), Y(0.22)]], WHITE);
-      cv.poly([[X(0.38), Y(0.30)], [X(0.48), Y(0.30)], [X(0.43), Y(0.10)]], WHITE);
-      cv.poly([[X(0.67), Y(0.44)], [X(0.75), Y(0.44)], [X(0.71), Y(0.30)]], WHITE);
-      cv.rect(X(0.84), Y(0.12), w * 0.02, h * 0.30, hx("#8A5A24"));
-      cv.tri(X(0.85), Y(0.12), X(0.85), Y(0.24), X(0.93), Y(0.18), hx("#C0392B"));
-      break;
-    }
-    case 9: {
-      // Kim China visit: teal sky, port crane, green armored train.
-      cv.rect(x, y, w, h, hx("#C8DCD8"));
-      // crane
-      cv.rect(X(0.68), Y(0.20), w * 0.03, h * 0.60, hx("#C96F4A"));
-      cv.line(X(0.68), Y(0.22), X(0.95), Y(0.30), 3, hx("#C96F4A"));
-      cv.line(X(0.88), Y(0.30), X(0.88), Y(0.44), 2, INK);
-      cv.rect(X(0.85), Y(0.44), w * 0.06, h * 0.08, hx("#8A5A24"));
-      // train
-      cv.rect(X(0.05), Y(0.58), w * 0.58, h * 0.24, hx("#1E5C46"));
-      cv.rect(X(0.05), Y(0.58), w * 0.58, h * 0.05, GOLD);
-      for (let i = 0; i < 6; i++) cv.rect(X(0.09 + i * 0.09), Y(0.66), w * 0.05, h * 0.10, hx("#BFE3D2"));
-      cv.disc(X(0.14), Y(0.86), S(0.045), INK);
-      cv.disc(X(0.30), Y(0.86), S(0.045), INK);
-      cv.disc(X(0.46), Y(0.86), S(0.045), INK);
-      cv.line(x, Y(0.88), x + w, Y(0.88), 2, INK);
-      // red flag
-      cv.rect(X(0.95), Y(0.55), w * 0.012, h * 0.30, INK);
-      cv.rect(X(0.95), Y(0.55), w * 0.05, h * 0.10, hx("#C0392B"));
-      break;
-    }
-    case 10: {
-      // DR Congo: ochre ground, green hills, walking figures, tents.
-      cv.rect(x, y, w, h, hx("#E8D9B0"));
-      cv.poly([[x, Y(0.75)], [X(0.55), Y(0.75)], [X(0.22), Y(0.30)]], hx("#6E8F5A"));
-      cv.poly([[X(0.40), Y(0.75)], [x + w, Y(0.75)], [X(0.78), Y(0.38)]], hx("#5A7A48"));
-      cv.tri(X(0.62), Y(0.72), X(0.74), Y(0.72), X(0.68), Y(0.52), hx("#EFE8DC"));
-      cv.tri(X(0.78), Y(0.72), X(0.90), Y(0.72), X(0.84), Y(0.54), hx("#D8CDB8"));
-      // walking figures
-      const fig = (fx: number, fy: number, c: RGB): void => {
-        cv.disc(X(fx), Y(fy), S(0.035), c);
-        cv.line(X(fx), Y(fy + 0.04), X(fx), Y(fy + 0.16), 2, c);
-        cv.line(X(fx), Y(fy + 0.16), X(fx - 0.03), Y(fy + 0.26), 2, c);
-        cv.line(X(fx), Y(fy + 0.16), X(fx + 0.03), Y(fy + 0.26), 2, c);
-      };
-      fig(0.16, 0.44, hx("#7A3B2E"));
-      fig(0.26, 0.50, hx("#3E5A7A"));
-      fig(0.36, 0.46, hx("#7A3B2E"));
-      break;
-    }
-    case 11: {
-      // Brazil: green field, yellow diamond, blue globe, white shield check.
-      cv.rect(x, y, w, h, hx("#1E7A4C"));
-      cv.poly([[X(0.50), Y(0.10)], [X(0.92), Y(0.50)], [X(0.50), Y(0.90)], [X(0.08), Y(0.50)]], GOLD);
-      cv.disc(X(0.50), Y(0.50), S(0.20), hx("#1F3A6E"));
-      cv.line(X(0.33), Y(0.44), X(0.67), Y(0.56), 2, WHITE);
-      // shield with check
-      cv.poly([[X(0.74), Y(0.14)], [X(0.94), Y(0.14)], [X(0.94), Y(0.44)], [X(0.84), Y(0.62)], [X(0.74), Y(0.44)]], WHITE);
-      cv.line(X(0.78), Y(0.36), X(0.82), Y(0.44), 3, hx("#2E6B4F"));
-      cv.line(X(0.82), Y(0.44), X(0.90), Y(0.24), 3, hx("#2E6B4F"));
-      break;
-    }
-    case 12: {
-      // Queensland quake: pale sky, house on coast, red seismic wave.
-      cv.rect(x, y, w, h, hx("#F3E4C8"));
-      cv.disc(X(0.82), Y(0.20), S(0.09), hx("#E8B54D"));
-      cv.rect(X(0.10), Y(0.55), w * 0.34, h * 0.30, WHITE);
-      cv.poly([[X(0.06), Y(0.55)], [X(0.48), Y(0.55)], [X(0.27), Y(0.32)]], hx("#B03A2E"));
-      cv.rect(X(0.24), Y(0.66), w * 0.08, h * 0.19, hx("#5B7FA6"));
-      cv.rect(X(0.13), Y(0.60), w * 0.06, h * 0.08, hx("#7FA3C8"));
-      cv.rect(X(0.34), Y(0.60), w * 0.06, h * 0.08, hx("#7FA3C8"));
-      // seismic wave
-      cv.line(X(0.52), Y(0.42), X(0.60), Y(0.42), 2, hx("#C0392B"));
-      cv.line(X(0.60), Y(0.42), X(0.64), Y(0.22), 2, hx("#C0392B"));
-      cv.line(X(0.64), Y(0.22), X(0.68), Y(0.62), 2, hx("#C0392B"));
-      cv.line(X(0.68), Y(0.62), X(0.72), Y(0.30), 2, hx("#C0392B"));
-      cv.line(X(0.72), Y(0.30), X(0.78), Y(0.42), 2, hx("#C0392B"));
-      cv.line(X(0.78), Y(0.42), X(0.90), Y(0.42), 2, hx("#C0392B"));
-      // sea
-      cv.rect(x, Y(0.85), w, h * 0.15, hx("#5B8AA8"));
-      cv.line(X(0.55), Y(0.90), X(0.75), Y(0.90), 2, WHITE);
-      cv.line(X(0.80), Y(0.94), X(0.95), Y(0.94), 2, WHITE);
-      break;
-    }
-    case 13: {
-      // Europa Clipper: dark space, Earth, spacecraft, Jupiter.
-      cv.rect(x, y, w, h, hx("#0B1526"));
-      for (let i = 0; i < 14; i++) {
-        const sx = 0.04 + ((i * 37) % 90) / 100;
-        const sy = 0.06 + ((i * 53) % 80) / 100;
-        cv.disc(X(sx), Y(sy), 1, WHITE);
-      }
-      // Jupiter top right
-      cv.disc(X(0.82), Y(0.22), S(0.11), hx("#C98F5A"));
-      cv.line(X(0.72), Y(0.18), X(0.92), Y(0.18), 2, hx("#A86A3C"));
-      cv.line(X(0.72), Y(0.26), X(0.92), Y(0.26), 2, hx("#A86A3C"));
-      // Earth bottom left
-      cv.disc(X(0.18), Y(0.78), S(0.13), hx("#3E7CB1"));
-      cv.disc(X(0.14), Y(0.74), S(0.05), hx("#4E9A51"));
-      cv.disc(X(0.22), Y(0.82), S(0.04), hx("#4E9A51"));
-      // spacecraft: gold panels + silver body + dish
-      cv.rect(X(0.44), Y(0.44), w * 0.20, h * 0.10, GOLD);
-      cv.rect(X(0.52), Y(0.36), w * 0.10, h * 0.26, hx("#C9CDD3"));
-      cv.ring(X(0.72), Y(0.49), S(0.09), 2, WHITE);
-      cv.line(X(0.62), Y(0.49), X(0.68), Y(0.49), 2, WHITE);
-      cv.line(X(0.44), Y(0.49), X(0.30), Y(0.30), 2, hx("#C9CDD3"));
-      break;
+function sceneIndia(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [238, 228, 205]);
+  // parliament dome + columns
+  fillRect(x + w * 0.06, y + h * 0.62, w * 0.42, h * 0.30, [210, 180, 140]);
+  fillPoly([[x + w * 0.10, y + h * 0.62], [x + w * 0.27, y + h * 0.34], [x + w * 0.44, y + h * 0.62]], [190, 155, 110]);
+  fillCircle(x + w * 0.27, y + h * 0.34, 4, [190, 155, 110]);
+  for (let i = 0; i < 4; i++) fillRect(x + w * (0.10 + i * 0.10), y + h * 0.66, 3, h * 0.24, [240, 220, 190]);
+  // flag
+  strokeLine(x + w * 0.27, y + h * 0.34, x + w * 0.27, y + h * 0.16, 1.5, [60, 60, 60]);
+  fillRect(x + w * 0.27, y + h * 0.16, 14, 4, [255, 140, 40]); fillRect(x + w * 0.27, y + h * 0.20, 14, 4, WHITE); fillRect(x + w * 0.27, y + h * 0.24, 14, 4, [20, 140, 60]);
+  // seat semicircle: rows of coloured dots
+  const cols: RGB[] = [[255, 140, 40], [20, 140, 60], [30, 90, 160], [200, 40, 40], [120, 120, 120], [200, 160, 40]];
+  const cx = x + w * 0.72, cy = y + h * 0.78;
+  for (let row = 0; row < 4; row++) {
+    const r = 14 + row * 11, cnt = 5 + row * 3;
+    for (let i = 0; i < cnt; i++) {
+      const a = Math.PI + (Math.PI * i) / (cnt - 1);
+      fillCircle(cx + r * Math.cos(a), cy + r * Math.sin(a) * 0.9, 3.2, cols[(i + row) % cols.length]);
     }
   }
 }
-
-// ---------------------------------------------------------------- world map
-// Simplified continent outlines in [lon, lat]. Flat stylised map, equirect.
-const CONTINENTS: [number, number][][] = [
-  // North America
-  [[-168, 66], [-165, 60], [-158, 58], [-152, 60], [-140, 60], [-135, 58], [-130, 54], [-125, 49], [-124, 42], [-120, 34], [-114, 29], [-110, 24], [-105, 20], [-97, 16], [-94, 17], [-90, 14], [-86, 12], [-83, 9], [-80, 8], [-79, 9], [-82, 12], [-84, 16], [-87, 21], [-90, 21], [-91, 19], [-96, 19], [-97, 26], [-93, 30], [-89, 30], [-84, 30], [-81, 26], [-80, 32], [-76, 35], [-74, 39], [-70, 42], [-68, 45], [-65, 44], [-60, 47], [-55, 52], [-60, 55], [-65, 60], [-68, 58], [-78, 62], [-85, 66], [-92, 66], [-95, 69], [-110, 68], [-125, 70], [-140, 70], [-155, 71], [-165, 68]],
-  // Greenland
-  [[-58, 64], [-52, 60], [-43, 60], [-40, 64], [-32, 68], [-22, 70], [-20, 74], [-25, 78], [-35, 80], [-55, 80], [-60, 76], [-68, 76], [-58, 70], [-55, 66]],
-  // South America
-  [[-80, 9], [-77, 4], [-80, -3], [-81, -6], [-77, -12], [-72, -18], [-70, -23], [-70, -30], [-72, -37], [-73, -44], [-74, -50], [-70, -54], [-66, -55], [-68, -50], [-65, -45], [-62, -41], [-58, -35], [-52, -32], [-48, -28], [-41, -23], [-39, -17], [-35, -9], [-35, -6], [-41, -3], [-44, -2], [-50, 0], [-53, 4], [-58, 6], [-62, 9], [-68, 11], [-72, 12], [-77, 8]],
-  // Africa
-  [[-17, 15], [-17, 21], [-15, 27], [-10, 31], [-6, 34], [-2, 35], [5, 37], [10, 37], [11, 34], [15, 32], [20, 32], [25, 32], [30, 31], [32, 31], [34, 28], [35, 24], [37, 20], [38, 18], [40, 15], [43, 12], [48, 11], [51, 12], [51, 10], [46, 5], [42, 0], [40, -5], [40, -10], [39, -15], [36, -20], [33, -26], [28, -33], [20, -35], [17, -32], [15, -27], [13, -20], [12, -15], [13, -10], [12, -5], [9, -1], [9, 4], [4, 6], [-2, 5], [-8, 5], [-13, 8], [-16, 12]],
-  // Eurasia
-  [[-10, 36], [-9, 43], [-2, 44], [-1, 46], [-4, 48], [-2, 50], [2, 51], [5, 53], [8, 57], [10, 59], [6, 62], [12, 66], [18, 70], [28, 71], [35, 68], [42, 68], [50, 69], [58, 69], [66, 72], [72, 73], [80, 73], [90, 75], [100, 77], [110, 74], [120, 73], [130, 72], [140, 72], [150, 70], [160, 70], [170, 67], [178, 65], [178, 62], [170, 60], [162, 58], [158, 52], [150, 59], [142, 55], [140, 50], [135, 43], [130, 42], [127, 40], [126, 38], [122, 38], [120, 32], [122, 28], [118, 25], [110, 20], [108, 18], [105, 10], [103, 8], [100, 8], [98, 12], [95, 15], [92, 16], [90, 22], [88, 22], [85, 20], [80, 15], [77, 8], [75, 12], [72, 20], [68, 23], [66, 25], [62, 25], [58, 25], [56, 27], [52, 28], [50, 29], [48, 30], [44, 29], [40, 28], [38, 24], [36, 21], [35, 18], [39, 21], [38, 24], [35, 28], [34, 28], [35, 31], [36, 36], [33, 36], [30, 36], [27, 37], [23, 36], [22, 37], [20, 39], [18, 40], [15, 40], [12, 42], [10, 44], [8, 44], [3, 43], [0, 40], [-2, 37], [-6, 36], [-9, 37], [-10, 36]],
-  // UK
-  [[-5, 50], [-3, 53], [-5, 56], [-3, 58], [-1, 57], [0, 53], [-1, 51]],
-  // Japan
-  [[130, 31], [132, 33], [134, 34], [137, 35], [139, 35], [140, 38], [141, 41], [143, 42], [145, 44], [142, 45], [140, 44], [139, 40], [137, 37], [135, 34], [132, 33]],
-  // Sumatra
-  [[95, 5], [100, 0], [104, -3], [106, -6], [102, -5], [98, -2], [95, 2]],
-  // Borneo
-  [[109, 1], [113, 4], [117, 2], [119, -2], [116, -4], [110, -3], [108, -1]],
-  // New Guinea
-  [[131, -1], [136, -2], [141, -3], [146, -6], [150, -9], [146, -8], [141, -6], [136, -4], [132, -3]],
-  // Java
-  [[105, -6], [110, -7], [114, -8], [112, -7], [108, -7]],
-  // Australia
-  [[113, -22], [114, -30], [115, -35], [118, -35], [124, -33], [129, -32], [132, -32], [135, -35], [138, -35], [140, -38], [145, -38], [150, -37], [153, -32], [153, -27], [150, -23], [146, -19], [142, -15], [142, -11], [140, -17], [136, -15], [135, -12], [132, -11], [130, -13], [126, -14], [122, -17], [118, -20], [114, -21]],
-  // Madagascar
-  [[44, -16], [47, -15], [50, -16], [49, -20], [47, -25], [44, -25], [43, -20]],
-  // New Zealand
-  [[167, -45], [170, -43], [173, -41], [175, -38], [177, -38], [175, -40], [172, -43], [168, -46]],
+function sceneJobless(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [232, 240, 232]);
+  const n = 8, bw = (w * 0.86) / n;
+  for (let i = 0; i < n; i++) {
+    const bh = h * (0.62 - 0.45 * (i / (n - 1)));
+    fillRect(x + w * 0.05 + i * bw, y + h * 0.82 - bh, bw * 0.72, bh, [34, 120, 60]);
+  }
+  strokeLine(x + w * 0.06, y + h * 0.22, x + w * 0.92, y + h * 0.55, 2, RED);
+  fillPoly([[x + w * 0.92, y + h * 0.55], [x + w * 0.86, y + h * 0.50], [x + w * 0.86, y + h * 0.58]], RED);
+  // factory
+  fillRect(x + w * 0.62, y + h * 0.62, w * 0.30, h * 0.20, [80, 80, 85]);
+  fillRect(x + w * 0.66, y + h * 0.48, 4, h * 0.16, [80, 80, 85]); fillRect(x + w * 0.74, y + h * 0.42, 4, h * 0.22, [80, 80, 85]);
+  fillRect(x + w * 0.66, y + h * 0.66, 6, 5, [255, 220, 120]); fillRect(x + w * 0.78, y + h * 0.66, 6, 5, [255, 220, 120]);
+}
+function sceneEU(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [20, 50, 120]);
+  const cx = x + w * 0.30, cy = y + h * 0.52, r = h * 0.30;
+  for (let i = 0; i < 12; i++) {
+    const a = (Math.PI * 2 * i) / 12 - Math.PI / 2;
+    fillCircle(cx + r * Math.cos(a), cy + r * Math.sin(a), 3.5, GOLD);
+  }
+  // passport
+  fillRect(x + w * 0.62, y + h * 0.30, w * 0.24, h * 0.44, [150, 20, 30]);
+  strokeCircle(x + w * 0.74, y + h * 0.48, 7, 1.5, GOLD);
+  drawText(x + w * 0.65, y + h * 0.40, "EU", 8, GOLD, 1.2, 0.5);
+  // no-entry stamp
+  strokeCircle(x + w * 0.80, y + h * 0.78, 9, 3, RED);
+  strokeLine(x + w * 0.80 - 7, y + h * 0.78 - 4, x + w * 0.80 + 7, y + h * 0.78 + 4, 3, RED);
+}
+function sceneNvidia(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [12, 40, 28]);
+  // senate columns left
+  for (let i = 0; i < 3; i++) { fillRect(x + w * (0.06 + i * 0.13), y + h * 0.30, w * 0.08, h * 0.55, [230, 225, 210]); fillRect(x + w * (0.04 + i * 0.13), y + h * 0.26, w * 0.12, h * 0.06, [230, 225, 210]); }
+  fillRect(x + w * 0.04, y + h * 0.22, w * 0.40, h * 0.06, [230, 225, 210]);
+  // chip
+  fillRect(x + w * 0.58, y + h * 0.30, w * 0.30, h * 0.44, [20, 140, 70]);
+  strokeCircle(x + w * 0.73, y + h * 0.52, 9, 1.5, WHITE);
+  for (let i = 0; i < 4; i++) { strokeLine(x + w * 0.58, y + h * (0.36 + i * 0.10), x + w * 0.52, y + h * (0.36 + i * 0.10), 1.5, [120, 200, 150]); strokeLine(x + w * 0.88, y + h * (0.36 + i * 0.10), x + w * 0.94, y + h * (0.36 + i * 0.10), 1.5, [120, 200, 150]); }
+  drawText(x + w * 0.66, y + h * 0.56, "AI", 11, WHITE, 1.4, 0.5);
+  // circuit traces
+  strokeLine(x + w * 0.52, y + h * 0.80, x + w * 0.94, y + h * 0.80, 1.5, [120, 200, 150]);
+  strokeLine(x + w * 0.60, y + h * 0.80, x + w * 0.60, y + h * 0.92, 1.5, [120, 200, 150]);
+  strokeLine(x + w * 0.86, y + h * 0.80, x + w * 0.86, y + h * 0.92, 1.5, [120, 200, 150]);
+}
+function sceneGaza(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [200, 210, 220]);
+  // rain
+  for (let i = 0; i < 14; i++) strokeLine(x + w * (0.04 + i * 0.07), y + h * 0.06, x + w * (0.02 + i * 0.07), y + h * 0.16, 1, [140, 170, 200]);
+  // tents
+  for (let i = 0; i < 3; i++) {
+    const tx = x + w * (0.08 + i * 0.30);
+    fillPoly([[tx, y + h * 0.62], [tx + w * 0.11, y + h * 0.36], [tx + w * 0.22, y + h * 0.62]], [240, 230, 210]);
+    fillPoly([[tx + w * 0.11, y + h * 0.36], [tx + w * 0.16, y + h * 0.62], [tx + w * 0.22, y + h * 0.62]], [210, 195, 170]);
+  }
+  // flood water
+  fillRect(x, y + h * 0.66, w, h * 0.34, [70, 130, 180]);
+  strokeLine(x + w * 0.06, y + h * 0.74, x + w * 0.30, y + h * 0.74, 1.5, [200, 230, 245]);
+  strokeLine(x + w * 0.55, y + h * 0.82, x + w * 0.85, y + h * 0.82, 1.5, [200, 230, 245]);
+  strokeLine(x + w * 0.20, y + h * 0.90, x + w * 0.48, y + h * 0.90, 1.5, [200, 230, 245]);
+}
+function sceneNepal(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [205, 220, 235]);
+  fillPoly([[x, y + h * 0.75], [x + w * 0.25, y + h * 0.18], [x + w * 0.50, y + h * 0.75]], [120, 130, 150]);
+  fillPoly([[x + w * 0.30, y + h * 0.75], [x + w * 0.58, y + h * 0.10], [x + w * 0.86, y + h * 0.75]], [90, 105, 130]);
+  fillPoly([[x + w * 0.25, y + h * 0.18], [x + w * 0.20, y + h * 0.30], [x + w * 0.30, y + h * 0.30]], WHITE);
+  fillPoly([[x + w * 0.58, y + h * 0.10], [x + w * 0.52, y + h * 0.24], [x + w * 0.64, y + h * 0.24]], WHITE);
+  // river
+  fillPoly([[x, y + h * 0.78], [x + w * 0.30, y + h * 0.72], [x + w * 0.70, y + h * 0.86], [x + w, y + h * 0.80], [x + w, y + h], [x, y + h]], [90, 150, 200]);
+  // prayer flags
+  strokeLine(x + w * 0.06, y + h * 0.14, x + w * 0.55, y + h * 0.08, 1, [60, 60, 60]);
+  const fc: RGB[] = [[200, 40, 40], [255, 160, 40], [40, 120, 200], [30, 140, 70], [240, 230, 240]];
+  for (let i = 0; i < 5; i++) fillPoly([[x + w * (0.10 + i * 0.09), y + h * 0.135 - i * 0.6], [x + w * (0.16 + i * 0.09), y + h * 0.128 - i * 0.6], [x + w * (0.13 + i * 0.09), y + h * 0.135 + 8 - i * 0.6]], fc[i]);
+}
+function sceneKim(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [215, 225, 230]);
+  // port crane
+  strokeLine(x + w * 0.82, y + h * 0.10, x + w * 0.82, y + h * 0.70, 3, [70, 80, 95]);
+  strokeLine(x + w * 0.82, y + h * 0.10, x + w * 0.98, y + h * 0.22, 2, [70, 80, 95]);
+  strokeLine(x + w * 0.98, y + h * 0.22, x + w * 0.98, y + h * 0.34, 1.5, [70, 80, 95]);
+  // flags
+  fillRect(x + w * 0.08, y + h * 0.12, 12, 8, [200, 40, 40]); fillRect(x + w * 0.24, y + h * 0.12, 12, 8, [200, 40, 40]);
+  strokeLine(x + w * 0.08, y + h * 0.12, x + w * 0.08, y + h * 0.28, 1.5, [60, 60, 60]);
+  strokeLine(x + w * 0.24, y + h * 0.12, x + w * 0.24, y + h * 0.28, 1.5, [60, 60, 60]);
+  // armored train
+  fillRect(x + w * 0.06, y + h * 0.52, w * 0.80, h * 0.22, [30, 90, 50]);
+  fillRect(x + w * 0.06, y + h * 0.52, w * 0.80, h * 0.05, [220, 180, 40]);
+  for (let i = 0; i < 5; i++) fillRect(x + w * (0.10 + i * 0.155), y + h * 0.60, w * 0.09, h * 0.09, [190, 220, 235]);
+  fillCircle(x + w * 0.14, y + h * 0.80, 4, [30, 30, 30]); fillCircle(x + w * 0.42, y + h * 0.80, 4, [30, 30, 30]); fillCircle(x + w * 0.74, y + h * 0.80, 4, [30, 30, 30]);
+  strokeLine(x, y + h * 0.84, x + w, y + h * 0.84, 2, [60, 60, 60]);
+}
+function sceneCongo(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [220, 230, 200]);
+  fillPoly([[x, y + h * 0.70], [x + w * 0.30, y + h * 0.30], [x + w * 0.60, y + h * 0.70]], [120, 160, 90]);
+  fillPoly([[x + w * 0.45, y + h * 0.70], [x + w * 0.72, y + h * 0.22], [x + w, y + h * 0.70]], [100, 145, 80]);
+  // tents
+  for (let i = 0; i < 2; i++) {
+    const tx = x + w * (0.10 + i * 0.32);
+    fillPoly([[tx, y + h * 0.68], [tx + w * 0.08, y + h * 0.50], [tx + w * 0.16, y + h * 0.68]], [235, 225, 200]);
+  }
+  // walking group with bundles
+  for (let i = 0; i < 3; i++) {
+    const px = x + w * (0.55 + i * 0.13), py = y + h * 0.74;
+    fillCircle(px, py - 10, 3.5, [90, 60, 40]);
+    strokeLine(px, py - 6, px, py + 6, 2.5, [90, 60, 40]);
+    strokeLine(px, py + 6, px - 4, py + 14, 2, [90, 60, 40]);
+    strokeLine(px, py + 6, px + 4, py + 14, 2, [90, 60, 40]);
+    fillCircle(px + 1, py - 14, 3, [200, 160, 60]);
+  }
+}
+function sceneBrazil(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [20, 140, 70]);
+  fillPoly([[x + w * 0.50, y + h * 0.08], [x + w * 0.92, y + h * 0.50], [x + w * 0.50, y + h * 0.92], [x + w * 0.08, y + h * 0.50]], [255, 210, 0]);
+  fillCircle(x + w * 0.50, y + h * 0.50, h * 0.24, [20, 60, 160]);
+  // congress: twin towers + dome
+  fillRect(x + w * 0.10, y + h * 0.62, w * 0.16, h * 0.24, [240, 240, 235]);
+  fillRect(x + w * 0.30, y + h * 0.62, w * 0.16, h * 0.24, [240, 240, 235]);
+  fillPoly([[x + w * 0.55, y + h * 0.86], [x + w * 0.70, y + h * 0.60], [x + w * 0.85, y + h * 0.86]], [240, 240, 235]);
+  // gavel
+  strokeLine(x + w * 0.78, y + h * 0.16, x + w * 0.92, y + h * 0.30, 2.5, [120, 80, 40]);
+  fillRect(x + w * 0.72, y + h * 0.10, 12, 6, [120, 80, 40]);
+}
+function sceneQuake(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [190, 215, 235]);
+  // coast
+  fillPoly([[x, y + h * 0.55], [x + w * 0.30, y + h * 0.45], [x + w * 0.55, y + h * 0.60], [x + w * 0.80, y + h * 0.50], [x + w, y + h * 0.62], [x + w, y + h], [x, y + h]], [240, 225, 180]);
+  fillRect(x, y + h * 0.62, w, h * 0.38, [110, 170, 210]);
+  // house
+  fillPoly([[x + w * 0.14, y + h * 0.52], [x + w * 0.26, y + h * 0.38], [x + w * 0.38, y + h * 0.52]], [190, 50, 40]);
+  fillRect(x + w * 0.16, y + h * 0.52, w * 0.20, h * 0.14, [245, 240, 225]);
+  // seismograph
+  fillRect(x + w * 0.60, y + h * 0.18, w * 0.34, h * 0.30, WHITE);
+  strokePolyline([[x + w * 0.62, y + h * 0.36], [x + w * 0.67, y + h * 0.36], [x + w * 0.69, y + h * 0.24], [x + w * 0.71, y + h * 0.44], [x + w * 0.73, y + h * 0.30], [x + w * 0.76, y + h * 0.42], [x + w * 0.79, y + h * 0.28], [x + w * 0.82, y + h * 0.40], [x + w * 0.86, y + h * 0.36], [x + w * 0.92, y + h * 0.36]], 1.5, RED);
+}
+function sceneClipper(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, [10, 18, 48]);
+  for (let i = 0; i < 24; i++) {
+    const sx = x + ((i * 37) % 100) / 100 * w, sy = y + ((i * 53) % 100) / 100 * h;
+    fillCircle(sx, sy, 1, WHITE);
+  }
+  // Earth
+  fillCircle(x + w * 0.20, y + h * 0.72, h * 0.30, [40, 110, 200]);
+  fillCircle(x + w * 0.16, y + h * 0.66, h * 0.10, [60, 170, 90]);
+  fillCircle(x + w * 0.26, y + h * 0.80, h * 0.08, [60, 170, 90]);
+  // trajectory arc
+  for (let dx = 0; dx < w * 0.55; dx += 9) {
+    const t = dx / (w * 0.55);
+    strokeLine(x + w * 0.28 + dx, y + h * 0.72 - t * t * h * 0.45, x + w * 0.28 + dx + 5, y + h * 0.72 - (t + 0.02) * (t + 0.02) * h * 0.45, 1.2, [255, 220, 120]);
+  }
+  // spacecraft
+  fillRect(x + w * 0.68, y + h * 0.28, w * 0.16, h * 0.10, [210, 200, 170]);
+  fillRect(x + w * 0.52, y + h * 0.30, w * 0.16, h * 0.06, [40, 90, 180]);
+  fillRect(x + w * 0.84, y + h * 0.30, w * 0.14, h * 0.06, [40, 90, 180]);
+  fillCircle(x + w * 0.76, y + h * 0.33, 4, [255, 220, 120]);
+}
+const SCENES: ((x: number, y: number, w: number, h: number) => void)[] = [
+  sceneKyiv, sceneClimate, sceneIndia, sceneJobless, sceneEU, sceneNvidia,
+  sceneGaza, sceneNepal, sceneKim, sceneCongo, sceneBrazil, sceneQuake, sceneClipper,
 ];
 
-interface Card {
-  n: number;
-  badge: string;
-  headline: string;
-  summary: string;
-  why: string;
-  source: string;
-  verdict: string;
-  pill: string;
-  pillKind: string;
-  accent: string;
-  lat: number | null;
-  lon: number | null;
-  pinDx?: number;
-  pinDy?: number;
-}
-interface Brief {
-  cat: string;
-  text: string;
-  source: string;
-}
-interface NumBox {
-  value: string;
-  label: string;
-}
-interface Data {
-  day: string;
-  topBarLeft: string;
-  topBarRight: string;
-  ticker: string;
-  numbers: NumBox[];
-  cards: Card[];
-  briefs: Brief[];
-  mapNote: string;
-  excluded: string;
-  footerNote: string[];
-}
-
-// ---------------------------------------------------------------- layout
-const MX = 8; // page margin
-const CW = W - 2 * MX; // content width 1008
-
-function pillColor(kind: string): RGB {
-  if (kind === "confirmed") return FOREST;
-  if (kind === "official") return NAVY;
-  if (kind === "reported") return hx("#8A6D1B");
-  return CRIMSON;
-}
-
-function drawPill(cv: Canvas, x: number, y: number, text: string, kind: string): number {
-  const w = textWidth(text, 1) + 10;
-  cv.rrect(x, y, w, 13, 3, pillColor(kind));
-  drawText(cv, x + 5, y + 3, text, 1, WHITE, { bold: true });
-  return w;
-}
-
-function drawCard(cv: Canvas, card: Card, x: number, y: number, w: number, h: number, big: boolean): void {
-  cv.rect(x, y, w, h, WHITE);
-  cv.frame(x, y, w, h, CARDLINE);
-  // number tab, top-left over the illustration
-  const sceneH = big ? 72 : 62;
-  drawScene(cv, card.n, x + 1, y + 1, w - 2, sceneH);
-  cv.rect(x + 1, y + 1, 20, 20, NAVY);
-  drawText(cv, x + 11, y + 7, String(card.n), 1, WHITE, { bold: true, align: "center" });
-  // pill, top-right over the illustration
-  const pillW = textWidth(card.pill, 1) + 10;
-  cv.rrect(x + w - pillW - 5, y + 5, pillW, 13, 3, pillColor(card.pillKind));
-  drawText(cv, x + w - pillW, y + 8, card.pill, 1, WHITE, { bold: true });
-  let cy = y + sceneH + 7;
-  // badge
-  drawText(cv, x + 7, cy, card.badge, 1, hx(card.accent), { bold: true, tracking: 0 });
-  cy += 11;
-  // headline, scale 2
-  const headLines = wrap(card.headline, w - 14, 2);
-  const headMax = big ? 2 : 3;
-  const shown = headLines.slice(0, headMax);
-  for (const ln of shown) {
-    drawText(cv, x + 7, cy, ln, 2, INK, { bold: true });
-    cy += 15;
+// ---------------------------------------------------------------------------
+// World map — simplified equirectangular continents, pins by lat/lon
+// ---------------------------------------------------------------------------
+const CONTINENTS: number[][][] = [
+  [[-168, 66], [-140, 70], [-125, 71], [-110, 68], [-95, 69], [-85, 66], [-75, 62], [-65, 60], [-55, 52], [-60, 46], [-70, 42], [-75, 35], [-80, 26], [-85, 30], [-90, 21], [-95, 19], [-105, 20], [-115, 28], [-125, 40], [-125, 49], [-140, 60], [-155, 58], [-165, 60]],
+  [[-80, 10], [-75, 5], [-70, 0], [-60, -5], [-50, -5], [-35, -8], [-40, -20], [-50, -30], [-60, -38], [-68, -52], [-72, -45], [-75, -30], [-80, -15], [-80, -5]],
+  [[-17, 15], [-10, 30], [0, 35], [10, 37], [20, 32], [30, 31], [35, 28], [43, 12], [48, 10], [40, 0], [35, -10], [30, -25], [20, -35], [15, -30], [12, -18], [9, -5], [8, 4], [-8, 5], [-15, 10]],
+  [[-10, 36], [-9, 43], [-2, 48], [0, 50], [5, 53], [8, 57], [10, 59], [18, 56], [21, 55], [28, 59], [30, 60], [23, 65], [18, 69], [12, 70], [5, 60], [0, 52], [-5, 48], [-10, 44]],
+  [[30, 60], [40, 68], [60, 69], [80, 72], [100, 77], [120, 76], [140, 72], [160, 69], [178, 66], [170, 60], [162, 55], [150, 60], [142, 50], [135, 43], [127, 40], [122, 38], [120, 30], [110, 20], [105, 10], [100, 8], [95, 15], [90, 22], [80, 15], [75, 10], [70, 20], [60, 25], [55, 28], [50, 30], [40, 35], [35, 36], [30, 42]],
+  [[113, -22], [114, -30], [115, -35], [120, -34], [129, -32], [137, -35], [140, -38], [147, -39], [150, -37], [153, -27], [150, -22], [146, -19], [142, -11], [136, -12], [132, -12], [126, -14], [122, -17], [118, -20]],
+];
+const PINS: { n: number; lat: number; lon: number }[] = [
+  { n: 1, lat: 50.45, lon: 30.52 },
+  { n: 3, lat: 28.6, lon: 77.2 },
+  { n: 4, lat: 38.9, lon: -77.0 },
+  { n: 5, lat: 50.85, lon: 4.35 },
+  { n: 6, lat: 36.5, lon: -75.5 },
+  { n: 7, lat: 31.5, lon: 34.47 },
+  { n: 8, lat: 27.7, lon: 85.3 },
+  { n: 9, lat: 39.1, lon: 117.4 },
+  { n: 10, lat: -3.4, lon: 29.9 },
+  { n: 11, lat: -15.8, lon: -47.9 },
+  { n: 12, lat: -21.1, lon: 149.2 },
+  { n: 13, lat: 2, lon: -18 },
+];
+function drawMap(x: number, y: number, w: number, h: number): void {
+  fillRect(x, y, w, h, SKY);
+  const proj = (lon: number, lat: number): [number, number] => [
+    x + ((lon + 180) / 360) * w,
+    y + ((80 - lat) / 140) * h,
+  ];
+  for (const cont of CONTINENTS) fillPoly(cont.map(([lon, lat]) => proj(lon, lat)), CREAM);
+  for (const pin of PINS) {
+    const [px, py] = proj(pin.lon, pin.lat);
+    fillCircle(px, py, 7, RED);
+    strokeCircle(px, py, 7, 1, WHITE);
+    drawTextC(px, py + 3, String(pin.n), 8, WHITE, 1.2, 0);
   }
-  cy += 3;
-  // summary, scale 1
-  const sumLines = wrap(card.summary, w - 14, 1);
-  for (const ln of sumLines.slice(0, 3)) {
-    drawText(cv, x + 7, cy, ln, 1, MUTED);
-    cy += 9;
-  }
-  cy += 3;
-  // why it matters
-  drawText(cv, x + 7, cy, "WHY IT MATTERS", 1, CRIMSON, { bold: true });
-  cy += 10;
-  const whyLines = wrap(card.why, w - 14, 1);
-  for (const ln of whyLines.slice(0, 2)) {
-    drawText(cv, x + 7, cy, ln, 1, INK);
-    cy += 9;
-  }
-  // source + verdict pill, anchored at card bottom
-  const sy = y + h - 16;
-  drawText(cv, x + 7, sy, card.source, 1, MUTED);
-  drawPill(cv, x + w - (textWidth(card.verdict, 1) + 10) - 6, sy - 3, card.verdict, card.pillKind);
 }
 
-function drawNumbers(cv: Canvas, numbers: NumBox[], y: number): void {
-  drawText(cv, MX, y, "THURSDAY IN NUMBERS", 1, NAVY, { bold: true, tracking: 1 });
-  cv.hline(MX, y + 11, CW, RULE);
-  const gap = 6;
-  const bw = (CW - gap * (numbers.length - 1)) / numbers.length;
-  const by = y + 15;
-  const bh = 44;
-  for (let i = 0; i < numbers.length; i++) {
-    const bx = MX + i * (bw + gap);
-    cv.rect(bx, by, bw, bh, WHITE);
-    cv.frame(bx, by, bw, bh, RULE);
-    const nb = numbers[i];
-    let scale = 3;
-    if (textWidth(nb.value, 3) > bw - 12) scale = 2;
-    drawText(cv, bx + bw / 2, by + 3, nb.value, scale, CRIMSON, { bold: true, align: "center" });
-    const lab = wrap(nb.label, bw - 10, 1);
-    let ly = by + 3 + 7 * scale + 3;
-    for (const ln of lab.slice(0, 2)) {
-      drawText(cv, bx + bw / 2, ly, ln, 1, INK, { align: "center" });
-      ly += 9;
+// ---------------------------------------------------------------------------
+// Data + layout
+// ---------------------------------------------------------------------------
+type Card = { n: number; cat: string; pill: string; headline: string; summary: string; why: string; source: string; badge: string };
+type Brief = { n: number; cat: string; text: string; source: string };
+type Data = {
+  topLeft: string; topRight: string; masthead: string; ticker: string;
+  numbers: { figure: string; label: string; pin: number }[];
+  cards: Card[]; briefs: Brief[];
+  mapCaption: string; excluded: string; footerLeft: string; footerRight: string; footerLine2: string;
+};
+const data = JSON.parse(fs.readFileSync(new URL("./stories.json", import.meta.url), "utf8")) as Data;
+
+const M = 8, CW = W - 2 * M; // margin, content width
+function badgeColor(b: string): RGB { return b === "CONFIRMED" ? GREEN : b === "OFFICIAL" ? BLUE : AMBER; }
+
+// Wrap text with a label ("WHY IT MATTERS: ") inline on the first line.
+// Returns the lines of body text; line 0 is drawn after the label.
+function wrapInline(text: string, maxW: number, size: number, weight: number, maxLines: number, labelW: number, tracking = 0): string[] {
+  const words = text.split(/\s+/).filter((w) => w.length > 0);
+  const lines: string[] = [];
+  let cur = "", first = true;
+  for (const word of words) {
+    const avail = first ? maxW - labelW : maxW;
+    const cand = cur ? cur + " " + word : word;
+    if (measure(cand, size, tracking, weight) <= avail || cur === "") { cur = cand; continue; }
+    lines.push(cur);
+    if (lines.length >= maxLines) { cur = ""; break; }
+    cur = word; first = false;
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  const used = lines.join(" ").split(/\s+/).filter((w) => w.length > 0).length;
+  if (used < words.length && lines.length > 0) {
+    let last = lines[lines.length - 1];
+    const avail = lines.length === 1 ? maxW - labelW : maxW;
+    while (last.length > 1 && measure(last + "...", size, tracking, weight) > avail) last = last.slice(0, -1).trimEnd();
+    lines[lines.length - 1] = last + "...";
+    warnings.push(`truncated: "${text}"`);
+  }
+  return lines;
+}
+// Trim a source to whole words so it never cuts a word in half; the outlet
+// that survives is always the first one.
+function trimSource(src: string, maxW: number, size: number): string {
+  if (measure(src, size, 0.2, 0.8) <= maxW) return src;
+  const words = src.split(" ");
+  while (words.length > 1) {
+    words.pop();
+    const t = words.join(" ").replace(/[·\s]+$/, "");
+    if (measure(t + " ...", size, 0.2, 0.8) <= maxW) return t + " ...";
+  }
+  return src.slice(0, 8) + " ...";
+}
+function drawCard(c: Card, x: number, y: number, w: number, h: number, big: boolean, sceneH: number): void {
+  setClip(x, y, x + w, y + h);
+  SCENES[c.n - 1](x + 1, y + 1, w - 2, sceneH);
+  badge(x + 14, y + 14, c.n);
+  pill(x + w - 6, y + 6, c.pill, big ? 8 : 7.5, RED, WHITE);
+  const pad = 8;
+  const tw = w - 2 * pad; // text width
+  // Kicker, auto-fit down to 6.5 px so the longest category never overflows.
+  let ks = big ? 8.5 : 8;
+  while (ks > 6.5 && measure(c.cat, ks, 0.4, 1.2) > tw) ks -= 0.25;
+  const hs = big ? 13.5 : 9, hw = big ? 2.2 : 1.8, hl = big ? 17 : 13;
+  const ss = 8, sw = big ? 0.9 : 0.85, sl = 10.5;
+  const kickerY = y + sceneH + 12;
+  drawText(x + pad, kickerY, c.cat, ks, RED, 1.2, 0.4);
+  const headTop = kickerY + 5;
+  drawBlock(x + pad, headTop, c.headline, hs, INK, hw, tw, big ? 2 : 3, hl, 0.1);
+  const sumTop = headTop + (big ? 2 : 3) * hl + 3; // 3 px gap headline-summary
+  drawBlock(x + pad, sumTop, c.summary, ss, BODY, sw, tw, 3, sl);
+  // WHY IT MATTERS inline at the start of the second paragraph.
+  const labelSize = big ? 7.5 : 6.5;
+  const whyTop = sumTop + 3 * sl + 4; // 4 px gap summary-why
+  const labelW = measure("WHY IT MATTERS: ", labelSize, 0.4, 1.0);
+  const whyLines = wrapInline(c.why, tw, ss, sw, 3, labelW);
+  for (let i = 0; i < whyLines.length; i++) {
+    const by = whyTop + (i + 1) * ss * 0.72 + i * (sl - ss * 0.72);
+    if (i === 0) {
+      drawText(x + pad, by, "WHY IT MATTERS: ", labelSize, RED, 1.0, 0.4);
+      drawText(x + pad + labelW, by, whyLines[i], ss, BODY, sw, 0);
+    } else {
+      drawText(x + pad, by, whyLines[i], ss, BODY, sw, 0);
     }
   }
+  // Source row, pinned to the card bottom; source auto-trimmed to whole words.
+  const srcY = y + h - 6;
+  const srcSize = big ? 7.5 : 6.5;
+  const bw = measure(c.badge, 6.5, 0.4, 1.0) + 8;
+  const src = trimSource(c.source, tw - bw - 6, srcSize);
+  drawText(x + pad, srcY, src, srcSize, BODY, 0.8, 0.2);
+  roundRect(x + w - pad - bw, srcY - 9, bw, 11, 2, badgeColor(c.badge));
+  drawText(x + w - pad - bw + 4, srcY + 1, c.badge, 6.5, WHITE, 1.0, 0.4);
+  resetClip();
+  // card border
+  strokeLine(x + 0.5, y + 0.5, x + w - 0.5, y + 0.5, 1, LINE);
+  strokeLine(x + 0.5, y + h - 0.5, x + w - 0.5, y + h - 0.5, 1, LINE);
+  strokeLine(x + 0.5, y + 0.5, x + 0.5, y + h - 0.5, 1, LINE);
+  strokeLine(x + w - 0.5, y + 0.5, x + w - 0.5, y + h - 0.5, 1, LINE);
 }
 
-function drawMap(cv: Canvas, cards: Card[], x: number, y: number, w: number, h: number, note: string): void {
-  // header band
-  cv.rect(x, y, w, 18, NAVY);
-  drawText(cv, x + 7, y + 5, "THE DAY ON THE MAP", 1, WHITE, { bold: true });
-  drawText(cv, x + w - 7, y + 5, "PINS 1-13", 1, WHITE, { bold: true, align: "right" });
-  const mapY0 = y + 20;
-  const mapH = h - 20 - 12;
-  const mapX = (lon: number): number => x + 8 + ((lon + 180) / 360) * (w - 16);
-  const mapY = (lat: number): number => mapY0 + ((78 - lat) / 134) * mapH;
-  for (const poly of CONTINENTS) {
-    const pts: [number, number][] = poly.map(([lo, la]) => [mapX(lo), mapY(la)]);
-    cv.poly(pts, LAND);
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[i];
-      const b = pts[(i + 1) % pts.length];
-      cv.line(a[0], a[1], b[0], b[1], 1, LANDLINE);
-    }
-  }
-  // pins
-  for (const card of cards) {
-    if (card.lat === null || card.lon === null) continue; // pin 2 is global
-    let px = mapX(card.lon);
-    let py = mapY(card.lat);
-    if (card.pinDx) px += card.pinDx;
-    if (card.pinDy) py += card.pinDy;
-    cv.disc(px, py, 8, CRIMSON);
-    cv.ring(px, py, 8, 1, WHITE);
-    drawText(cv, px, py - 3, String(card.n), 1, WHITE, { bold: true, align: "center" });
-  }
-  drawText(cv, x + 7, y + h - 10, note, 1, MUTED);
+function drawNumbersStrip(y: number, h: number): void {
+  const labelX = M, labelW = 96;
+  drawText(labelX, y + 16, "THURSDAY", 8.5, INK, 1.0, 0.4);
+  drawText(labelX, y + 28, "IN NUMBERS", 8.5, INK, 1.0, 0.4);
+  const x0 = M + labelW + 8, gap = 4;
+  const bw = (W - M - x0 - gap * 5) / 6;
+  data.numbers.forEach((n, i) => {
+    const bx = x0 + i * (bw + gap);
+    // figure, auto-shrunk to fit, with superscript story number
+    drawTextFit(bx + bw / 2, y + 22, n.figure, 18, bw - 10, RED, 2.6);
+    const fw = Math.min(measure(n.figure, 18, 0, 2.6), bw - 10);
+    drawText(bx + bw / 2 + fw / 2 + 2, y + 12, String(n.pin), 7, RED, 1.2, 0);
+    const lines = wrapText(n.label, bw - 8, 6.5, 2, 0, 0.85);
+    lines.forEach((ln, li) => drawTextC(bx + bw / 2, y + 33 + li * 10.5, ln, 6.5, BODY, 0.85, 0));
+  });
 }
 
-function drawBriefs(cv: Canvas, briefs: Brief[], x: number, y: number, w: number, h: number): void {
-  cv.rect(x, y, w, 18, NAVY);
-  drawText(cv, x + 7, y + 5, "ALSO ON THURSDAY 3 DECEMBER", 1, WHITE, { bold: true });
-  drawText(cv, x + w - 7, y + 5, "16 MORE STORIES", 1, WHITE, { bold: true, align: "right" });
-  const colW = (w - 8) / 2;
-  const rowH = (h - 22) / 8;
-  for (let i = 0; i < briefs.length; i++) {
-    const col = i < 8 ? 0 : 1;
-    const row = i % 8;
-    const bx = x + col * (colW + 8);
-    const by = y + 22 + row * rowH;
-    const b = briefs[i];
-    const srcW = textWidth(b.source, 1);
-    const first = b.cat + "  " + b.text;
-    const lines = wrap(first, colW - srcW - 10, 1);
-    // category in accent colour: redraw first line as cat + rest
-    const catW = textWidth(b.cat, 1);
-    drawText(cv, bx, by, b.cat, 1, CRIMSON, { bold: true });
-    const rest = lines[0].slice(b.cat.length).trim();
-    drawText(cv, bx + catW + 6, by, rest, 1, INK);
-    if (lines[1]) drawText(cv, bx, by + 8, lines[1], 1, INK);
-    // source tag, right aligned on first line
-    drawText(cv, bx + colW, by, b.source, 1, MUTED, { align: "right" });
-    if (row < 7) cv.hline(bx, by + rowH - 1, colW, RULE);
+function drawBriefs(x: number, y: number, w: number, h: number): void {
+  // NAVY panel, one column, one line per item, GOLD numbers, source right.
+  fillRect(x, y, w, h, NAVY);
+  const rowH = h / 16;
+  for (let i = 0; i < 16; i++) {
+    const b = data.briefs[i];
+    const ry = y + i * rowH;
+    const by = ry + 10;
+    drawText(x + 10, by, String(b.n), 8.5, GOLD, 1.2, 0.3);
+    const catX = x + 30;
+    drawText(catX, by, b.cat, 8, [255, 120, 90], 1.0, 0.3);
+    const catW = measure(b.cat, 8, 0.3, 1.0);
+    const textX = catX + catW + 6;
+    const srcW = measure(b.source, 7, 0.3, 1.0);
+    const srcX = x + w - 8 - srcW;
+    drawText(textX, by, b.text, 8.5, WHITE, 0.85, 0);
+    drawText(srcX, by, b.source, 7, [180, 190, 205], 1.0, 0.3);
   }
-}
-
-// ---------------------------------------------------------------- compose
-function build(): Canvas {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const data: Data = JSON.parse(readFileSync(join(here, "stories.json"), "utf8"));
-  const cv = new Canvas(PAPER);
-
-  // Top bar
-  drawText(cv, MX, 4, data.topBarLeft, 1, NAVY, { bold: true, tracking: 1 });
-  drawText(cv, MX + CW, 4, data.topBarRight, 1, INK, { align: "right" });
-  cv.hline(MX, 14, CW, INK);
-
-  // Masthead: navy band, huge white date
-  cv.rect(MX, 15, CW, 62, NAVY);
-  const title = data.day;
-  drawText(cv, MX + CW / 2, 27, title, 5, WHITE, { bold: true, align: "center" });
-  cv.rect(MX, 77, CW, 2, CRIMSON);
-
-  // Ticker
-  drawText(cv, MX + CW / 2, 84, data.ticker, 1, INK, { align: "center" });
-  cv.hline(MX, 94, CW, RULE);
-
-  // Numbers
-  drawNumbers(cv, data.numbers, 98);
-
-  // Story rows
-  const row1Y = 164;
-  const rowH = 204;
-  const row1Cards = data.cards.slice(0, 3);
-  const bigW = (CW - 12) / 3;
-  for (let i = 0; i < 3; i++) {
-    drawCard(cv, row1Cards[i], MX + i * (bigW + 6), row1Y, bigW, rowH, true);
-  }
-  const row2Cards = data.cards.slice(3, 8);
-  const row3Cards = data.cards.slice(8, 13);
-  const smallW = (CW - 24) / 5;
-  for (let i = 0; i < 5; i++) {
-    drawCard(cv, row2Cards[i], MX + i * (smallW + 6), row1Y + rowH + 6, smallW, rowH, false);
-    drawCard(cv, row3Cards[i], MX + i * (smallW + 6), row1Y + 2 * (rowH + 6), smallW, rowH, false);
-  }
-
-  // Bottom: map left, briefs right
-  const bottomY = row1Y + 3 * rowH + 12 + 6;
-  const bottomH = 158;
-  const halfW = (CW - 8) / 2;
-  drawMap(cv, data.cards, MX, bottomY, halfW, bottomH, data.mapNote);
-  drawBriefs(cv, data.briefs, MX + halfW + 8, bottomY, halfW, bottomH);
-
-  // Excluded strip
-  const exY = bottomY + bottomH + 6;
-  cv.rect(MX, exY, CW, 26, NAVY);
-  drawText(cv, MX + CW / 2, exY + 9, data.excluded, 1, WHITE, { align: "center" });
-
-  // Footer note
-  let fy = exY + 26 + 10;
-  for (const line of data.footerNote) {
-    drawText(cv, MX + CW / 2, fy, line, 1, MUTED, { align: "center" });
-    fy += 11;
-  }
-  return cv;
 }
 
 function main(): void {
+  fillAll(PAPER[0], PAPER[1], PAPER[2]);
+  // Top bar
+  drawText(M, 11, data.topLeft, 8.5, INK, 1.0, 0.5);
+  const trW = measure(data.topRight, 8.5, 0.5, 1.0);
+  drawText(W - M - trW, 11, data.topRight, 8.5, INK, 1.0, 0.5);
+  // Masthead on PAPER with double rules (v4's white-on-navy band read hollow).
+  fillRect(0, 18, W, 2, NAVY);
+  drawTextC(W / 2, 66, data.masthead, 43, NAVY, 4.8, 0.5);
+  fillRect(0, 84, W, 2, NAVY);
+  // Ticker
+  drawText(M, 96, data.ticker, 8.5, INK, 1.0, 0.1);
+  fillRect(0, 100, W, 2, RED);
+  // Numbers strip (48 px tall so labels never touch row 1)
+  drawNumbersStrip(104, 48);
+  // Card rows: row 1 (3 big), rows 2-3 (5 small each)
+  const gap = 6;
+  const bigW = (CW - 2 * gap) / 3, smallW = (CW - 4 * gap) / 5;
+  const row1Y = 156, row1H = 196, row2Y = 358, row2H = 186, row3Y = 550, row3H = 183;
+  for (let i = 0; i < 3; i++) drawCard(data.cards[i], M + i * (bigW + gap), row1Y, bigW, row1H, true, 61);
+  for (let i = 0; i < 5; i++) drawCard(data.cards[3 + i], M + i * (smallW + gap), row2Y, smallW, row2H, false, 47);
+  for (let i = 0; i < 5; i++) drawCard(data.cards[8 + i], M + i * (smallW + gap), row3Y, smallW, row3H, false, 44);
+  // Bottom band header
+  const bandY = 737;
+  fillRect(0, bandY, W, 22, NAVY);
+  drawText(M, bandY + 15, "THE DAY ON THE MAP", 9, WHITE, 1.0, 0.4);
+  drawText(M + 250, bandY + 15, "PINS 1–13", 9, WHITE, 1.0, 0.4);
+  drawText(M + 336, bandY + 15, "ALSO ON THURSDAY 3 DECEMBER", 9, WHITE, 1.0, 0.4);
+  const more = "16 MORE STORIES";
+  drawText(W - M - measure(more, 9, 0.4, 1.0), bandY + 15, more, 9, WHITE, 1.0, 0.4);
+  // Gold rule under the briefs header, in the gap above the panel.
+  fillRect(M + 336, 761, W - M - (M + 336), 2, GOLD);
+  // Map + briefs (single column, one line per item)
+  drawMap(M, 763, 328, 180);
+  const capLines = wrapText(data.mapCaption, 328, 7.5, 2, 0, 0.8);
+  capLines.forEach((ln, li) => drawText(M, 953 + li * 10, ln, 7.5, BODY, 0.8, 0));
+  drawBriefs(M + 336, 763, W - M - (M + 336), 208);
+  // Excluded strip
+  fillRect(0, 973, W, 18, NAVY);
+  drawText(M, 985, data.excluded, 7.5, WHITE, 0.9, 0.1);
+  // Footer, three lines so left and right never collide
+  drawText(M, 1000, data.footerLeft, 8, BODY, 0.8, 0.2);
+  drawText(M, 1010, data.footerRight, 8, BODY, 0.8, 0.2);
+  drawTextC(W / 2, 1020, data.footerLine2, 8, BODY, 0.8, 0.2);
+  // Write output
   const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-  mkdirSync(outDir, { recursive: true });
-  const cv = build();
-  const png = encodePNG(cv);
-  const outPath = join(outDir, "entry.png");
-  writeFileSync(outPath, png);
-  const sha = createHash("sha256").update(png).digest("hex");
-  console.log(`wrote ${outPath} ${png.length} bytes sha256=${sha}`);
+  fs.mkdirSync(outDir, { recursive: true });
+  const png = encodePNG(downsample(), W, H);
+  const outPath = path.join(outDir, "entry.png");
+  fs.writeFileSync(outPath, png);
+  const hash = crypto.createHash("sha256").update(png).digest("hex");
+  console.log(`wrote ${outPath} ${png.length} bytes sha256 ${hash}`);
+  if (warnings.length > 0) console.log("WARNINGS:\n" + warnings.join("\n"));
 }
-
 main();
